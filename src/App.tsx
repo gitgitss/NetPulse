@@ -1,0 +1,231 @@
+import { useCallback, useEffect, useState } from 'react';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { cmd, splitTotal, type MetaInfo, type Settings, type Snapshot, type SplitPoint } from './api';
+import { fmtRate } from './format';
+import Overview from './pages/Overview';
+import Connections from './pages/Connections';
+import History from './pages/History';
+import SettingsPage from './pages/Settings';
+
+type PageId = 'overview' | 'conns' | 'history' | 'settings';
+
+const NAV: { id: PageId; label: string }[] = [
+  { id: 'overview', label: '总览' },
+  { id: 'conns', label: '连接' },
+  { id: 'history', label: '历史' },
+  { id: 'settings', label: '设置' },
+];
+
+function applyTheme(theme: string) {
+  const el = document.documentElement;
+  if (theme === 'light' || theme === 'dark') el.dataset.theme = theme;
+  else delete el.dataset.theme;
+}
+
+function applyAccent(hex: string) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(hex || '');
+  if (!m) return;
+  const n = parseInt(m[1], 16);
+  const r = (n >> 16) & 255;
+  const g = (n >> 8) & 255;
+  const b = n & 255;
+  const el = document.documentElement;
+  el.style.setProperty('--accent', `#${m[1]}`);
+  el.style.setProperty('--accent-rgb', `${r}, ${g}, ${b}`);
+  const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+  el.style.setProperty('--accent-fg', lum > 160 ? '#1b1b1f' : '#ffffff');
+}
+
+function Logo() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <rect x="1" y="1" width="22" height="22" rx="6" fill="url(#np-lg)" />
+      <path d="M4 13h3l2-5 3 9 2.6-7 1.6 3H20" stroke="#fff" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" fill="none" />
+      <defs>
+        <linearGradient id="np-lg" x1="0" y1="0" x2="24" y2="24" gradientUnits="userSpaceOnUse">
+          <stop stopColor="#5b3df5" />
+          <stop offset="1" stopColor="#2fb6c9" />
+        </linearGradient>
+      </defs>
+    </svg>
+  );
+}
+
+export default function App() {
+  const [page, setPage] = useState<PageId>('overview');
+  const [settings, setSettings] = useState<Settings | null>(null);
+  const [meta, setMeta] = useState<MetaInfo | null>(null);
+  const [snap, setSnap] = useState<Snapshot | null>(null);
+  const [points, setPoints] = useState<SplitPoint[]>([]);
+  const [elevErr, setElevErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    let un: UnlistenFn | undefined;
+    let disposed = false;
+    (async () => {
+      try {
+        const [s, m, sn] = await Promise.all([cmd.getSettings(), cmd.getMeta(), cmd.getSnapshot()]);
+        if (disposed) return;
+        setSettings(s);
+        setMeta(m);
+        if (sn) setSnap(sn);
+        applyTheme(s.theme);
+        applyAccent(m.accent);
+        document.documentElement.dataset.mica = m.mica ? '1' : '0';
+        un = await listen<Snapshot>('tick', (e) => {
+          const p = e.payload;
+          setSnap(p);
+          setMeta((prev) => (prev ? { ...prev, etw_active: p.etw_active, etw_error: p.etw_error } : prev));
+          setPoints((prev) => {
+            const next = [...prev, { lan: p.rate.lan, wan: p.rate.wan }];
+            if (next.length > 60) next.splice(0, next.length - 60);
+            return next;
+          });
+        });
+      } catch (err) {
+        console.error(err);
+      }
+    })();
+    const onCtx = (e: MouseEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (t && t.closest('input, textarea')) return;
+      e.preventDefault();
+    };
+    document.addEventListener('contextmenu', onCtx);
+    return () => {
+      disposed = true;
+      un?.();
+      document.removeEventListener('contextmenu', onCtx);
+    };
+  }, []);
+
+  const loaded = settings !== null && meta !== null;
+  useEffect(() => {
+    if (!loaded) return;
+    const id = requestAnimationFrame(() => {
+      cmd.windowReady().catch(() => {});
+    });
+    return () => cancelAnimationFrame(id);
+  }, [loaded]);
+
+  useEffect(() => {
+    if (settings) applyTheme(settings.theme);
+  }, [settings?.theme]);
+
+  const handleApply = useCallback(async (next: Settings) => {
+    const saved = await cmd.updateSettings(next);
+    setSettings(saved);
+    applyTheme(saved.theme);
+    return saved;
+  }, []);
+
+  const handleAutostart = useCallback(async (enable: boolean) => {
+    const saved = await cmd.setAutostart(enable);
+    setSettings(saved);
+    return saved;
+  }, []);
+
+  const handleElevate = useCallback(async () => {
+    setElevErr(null);
+    try {
+      await cmd.elevate();
+    } catch (e) {
+      setElevErr(String(e));
+      window.setTimeout(() => setElevErr(null), 6000);
+    }
+  }, []);
+
+  const unitBinary = settings?.unit_binary ?? true;
+  const totalRate = splitTotal(snap?.rate);
+
+  return (
+    <div className="app">
+      <header
+        className="titlebar"
+        data-tauri-drag-region
+        onDoubleClick={() => {
+          cmd.winToggleMaximize().catch(() => {});
+        }}
+      >
+        <div className="titlebar-left" data-tauri-drag-region>
+          <Logo />
+          <span className="titlebar-title" data-tauri-drag-region>
+            NetPulse
+          </span>
+          {meta &&
+            (meta.admin ? (
+              <span className="chip chip-ok" title="以管理员身份运行，ETW 进程级流量采集可用">
+                管理员 · ETW
+              </span>
+            ) : (
+              <span className="chip chip-warn" title="未以管理员身份运行，仅采集网卡级数据">
+                受限模式
+              </span>
+            ))}
+        </div>
+        <div className="titlebar-spacer" data-tauri-drag-region />
+        <div className="titlebar-right">
+          <span className="rate-mini" title="实时下载 / 上传（局域网 + 外网合计）">
+            <span className="rx">↓ {fmtRate(totalRate.rx, unitBinary)}</span>
+            <span className="tx">↑ {fmtRate(totalRate.tx, unitBinary)}</span>
+          </span>
+          <button className="winbtn" title="最小化" onClick={() => cmd.winMinimize()}>
+            <span className="fluent">&#xE921;</span>
+          </button>
+          <button
+            className="winbtn"
+            title="最大化 / 还原"
+            onClick={() => {
+              cmd.winToggleMaximize().catch(() => {});
+            }}
+          >
+            <span className="fluent">&#xE922;</span>
+          </button>
+          <button
+            className="winbtn winbtn-close"
+            title={settings?.close_to_tray ? '关闭（最小化到托盘）' : '关闭'}
+            onClick={() => {
+              cmd.winClose().catch(() => {});
+            }}
+          >
+            <span className="fluent">&#xE8BB;</span>
+          </button>
+        </div>
+      </header>
+
+      <nav className="tabs">
+        {NAV.map((n) => (
+          <button
+            key={n.id}
+            className={`tab ${page === n.id ? 'active' : ''}`}
+            onClick={() => setPage(n.id)}
+          >
+            {n.label}
+          </button>
+        ))}
+      </nav>
+
+      {elevErr && <div className="notice notice-warn">{elevErr}</div>}
+
+      <main className="content">
+        {!loaded || !settings || !meta ? (
+          <div className="center-hint">正在加载…</div>
+        ) : page === 'overview' ? (
+          <Overview snap={snap} settings={settings} meta={meta} points={points} onElevate={handleElevate} />
+        ) : page === 'conns' ? (
+          <Connections settings={settings} meta={meta} onElevate={handleElevate} />
+        ) : page === 'history' ? (
+          <History settings={settings} />
+        ) : (
+          <SettingsPage
+            settings={settings}
+            meta={meta}
+            onApply={handleApply}
+            onAutostart={handleAutostart}
+            onElevate={handleElevate}
+          />
+        )}
+      </main>
+    </div>
+  );
+}
