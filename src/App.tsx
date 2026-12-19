@@ -78,7 +78,7 @@ export default function App() {
           setMeta((prev) => (prev ? { ...prev, etw_active: p.etw_active, etw_error: p.etw_error } : prev));
           setPoints((prev) => {
             const next = [...prev, { lan: p.rate.lan, wan: p.rate.wan }];
-            if (next.length > 60) next.splice(0, next.length - 60);
+            if (next.length > 62) next.splice(0, next.length - 62);
             return next;
           });
         });

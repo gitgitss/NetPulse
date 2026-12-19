@@ -93,7 +93,8 @@ export default function Overview({ snap, settings, meta, points, onElevate }: Pr
   );
   const lanSeries = points.map((p) => ({ rx: p.lan.rx, tx: p.lan.tx }));
   const wanSeries = points.map((p) => ({ rx: p.wan.rx, tx: p.wan.tx }));
-  const spanSec = Math.round((points.length * snap.refresh_ms) / 1000);
+  const sampleCount = Math.min(60, points.length);
+  const spanSec = Math.round((sampleCount * snap.refresh_ms) / 1000);
 
   const ifaceNames: string[] = [];
   const ssidNames: string[] = [];
@@ -192,7 +193,7 @@ export default function Overview({ snap, settings, meta, points, onElevate }: Pr
               <span className="rx small">↓ {fmtRate(rate.lan.rx, binary)}</span>
               <span className="tx small">↑ {fmtRate(rate.lan.tx, binary)}</span>
             </div>
-            <RateChart data={lanSeries} binary={binary} height={150} capacity={60} />
+            <RateChart data={lanSeries} binary={binary} height={150} capacity={60} intervalMs={snap.refresh_ms} tick={snap.ts_ms} />
           </div>
           <div className="chart-col">
             <div className="chart-col-head">
@@ -200,11 +201,11 @@ export default function Overview({ snap, settings, meta, points, onElevate }: Pr
               <span className="rx small">↓ {fmtRate(rate.wan.rx, binary)}</span>
               <span className="tx small">↑ {fmtRate(rate.wan.tx, binary)}</span>
             </div>
-            <RateChart data={wanSeries} binary={binary} height={150} capacity={60} />
+            <RateChart data={wanSeries} binary={binary} height={150} capacity={60} intervalMs={snap.refresh_ms} tick={snap.ts_ms} />
           </div>
         </div>
         <div className="muted small">
-          最近 {points.length} 次采样（约 {spanSec} 秒）· 全局速率由 ETW 统计并已排除 127.0.0.1 回环流量；
+          最近 {sampleCount} 次采样（约 {spanSec} 秒）· 全局速率由 ETW 统计并已排除 127.0.0.1 回环流量；
           {snap.etw_active
             ? ' 局域网 = 私有 / 保留地址及与本机同 /64 前缀的 IPv6 邻居，其余为外网'
             : ' 受限模式无法按目的地址区分局域网与外网，网卡计数统一计入外网'}
