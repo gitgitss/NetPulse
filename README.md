@@ -12,12 +12,13 @@ Tauri 2（Rust 采集核心 + WebView2 前端）+ 原生托盘/窗口，单实�
     - 时间段：近 5 分钟 / 30 分钟 / 1 小时 / 3 小时 / 1 天 / 3 天 / 7 天 / 30 天，显示区间内接收、发送、合计，按总流量排序
     - 筛选：网卡（全部网卡 / 各网卡 / 未知网卡）、Wi-Fi（全部 Wi-Fi / 各 SSID）；选 Wi-Fi 时若当前网卡不属于该 SSID 会自动清空网卡选择
     - 5 分钟 / 30 分钟 / 1 小时为滚动窗口（内存分钟桶）；3 小时及以上用 SQLite 小时桶聚合
+    - 进程排行中 mihomo / Clash 自动按来源拆分：本机流量显示为 `mihomo-本机`，局域网其他设备经代理的流量显示为 `mihomo-<局域网IP>`（网速与历史流量同样拆分）
   - 未连接的网卡折叠区
 - **连接**：系统 TCP/UDP 连接表 + ETW 每流流量，进程网速直接并入同一张表；列包括进程、协议、本地地址、远程地址（带 局域 / 外网 标记）、归属地与域名、TCP 状态、下载速率、上传速率（下载 / 上传并排横向显示，不显示累计流量）；长 IPv6 地址与域名自动省略、悬停可看完整内容；点击任意列名排序（再次点击切换升序 / 降序，地址按 IP 数值 + 端口排序，空地址始终排在最后）；可按「全部网络 / 局域网 / 外网」筛选；2 秒自动刷新；「近期」表示系统表中已消失但 60 秒内有流量的连接（主要是 UDP 远端与短连接）
 - **历史**
   - 顶部两张统计卡：「局域网」「外网」各自集中显示最近 N 天流量（含 ↓接收 / ↑发送 / 占比；今日流量在总览页查看）
   - 7 / 30 / 90 天每日流量柱状图、近 24 小时柱状图，各拆为「局域网 / 外网」两栏（局域网在左、外网在右）
-  - 时段下钻：点击任意日期柱查看当天流量（总量、局域网、外网、涉及进程数 + 当日 24 小时分布 + 各进程 / 网卡 / Wi-Fi / 远程 IP 明细）；再点击某一小时柱查看该小时各进程具体流量，可返回当天
+  - 时段下钻：点击任意日期柱查看当天流量（总量、局域网、外网、涉及进程数 + 当日 24 小时分布 + 各进程 / 网卡 / Wi-Fi / 远程 IP 明细）；再点击某一小时柱查看该小时各进程具体流量，可返回当天；点击某个进程可继续查看该进程在不同远程 IP 上的流量排行（`mihomo-*` 需安装可选插件）
   - 按网卡 / 按 Wi-Fi（SSID）/ 按进程 / 按远程 IP 排行（含 局域网 / 外网 接收 / 发送、合计与占比）
   - 导出 CSV（每日汇总或当前明细，含局域网 / 外网列）
   - SQLite 按小时聚合，后台自动清理超过保留天数的数据
@@ -29,6 +30,9 @@ Tauri 2（Rust 采集核心 + WebView2 前端）+ 原生托盘/窗口，单实�
   - GeoIP 归属地开关 + 一键下载 GeoLite2-City / ASN 数据库
   - 反向 DNS 域名解析开关、托盘悬停提示开关
   - 不统计的进程列表（进程名，忽略大小写）
+  - 局域网规则（IP、IP:端口、`*:端口` 或单独端口，命中的远端端点计入局域网）
+  - 网页配置端口：在后台开启 HTTP 端口，浏览器打开与桌面端完全一致的界面与功能（总览 / 连接 / 历史 / 设置）；可配置监听端口（默认 17890）、仅本机或局域网访问、访问密钥（`?key=` 或请求头 `X-NetPulse-Key`）、一键放行 Windows 防火墙
+  - 插件：可选安装 Mihomo / Clash 目标归因插件（通过 Clash 控制 API 读取 `/connections` 的 sourceIP 与目标元数据）；仅区分来源 IP 的 `mihomo-本机` / `mihomo-局域网IP` 拆分已内置，无需插件
   - 权限状态、ETW 状态、一键提权重启
 - **系统集成**
   - 首次启动引导 UAC 提权；拒绝时降级为「受限模式」：仍显示网卡级速率、「今日 / 本次运行 / 历史」总量与按网卡 / 按 Wi-Fi 小时聚合，连接页可查看系统连接表与 IP 归属地（进程名走 Toolhelp 快照兜底），连接表的速率列留空
@@ -85,7 +89,13 @@ Tauri 2（Rust 采集核心 + WebView2 前端）+ 原生托盘/窗口，单实�
   "dns_resolve": true,
   "geoip_enabled": true,
   "tray_tooltip": true,
-  "excluded_processes": []
+  "excluded_processes": [],
+  "lan_rules": [],
+  "plugins": [],
+  "web_console_enabled": false,
+  "web_console_port": 17890,
+  "web_console_lan": true,
+  "web_console_token": ""
 }
 ```
 
@@ -114,7 +124,7 @@ npx tauri build
 | 文件 | 说明 |
 | --- | --- |
 | `release\NetPulse.exe` | 免安装单文件（已内嵌前端，约 12 MB）；非管理员启动时会请求 UAC，拒绝则进入受限模式 |
-| `release\NetPulse_0.1.0_x64-setup.exe` | NSIS 安装包（约 3 MB，按用户安装；依赖系统 WebView2，Win11 自带） |
+| `release\NetPulse_0.2.0_x64-setup.exe` | NSIS 安装包（约 3 MB，按用户安装；依赖系统 WebView2，Win11 自带） |
 
 无 GUI 自检（需要管理员权限才有 ETW 数据，stdout 重定向到文件查看）：
 
@@ -127,8 +137,10 @@ netpulse.exe --probe
 ## 目录结构
 
 ```
-src/                     React 19 + TS 前端（5 页）
-src-tauri/src/
+src/                     React 19 + TS 前端（总览 / 连接 / 历史 / 设置 4 页）
+src-tauri/
+  build.rs               递归收集 dist/ 生成内嵌前端资产清单
+  src/
   net.rs                 网卡 / Wi-Fi 枚举
   etw.rs                 ETW 会话与事件解析、累计/增量聚合
   conns.rs               TCP/UDP 连接表
@@ -137,7 +149,9 @@ src-tauri/src/
   config.rs              settings.json、开机自启计划任务
   geo.rs                 GeoIP（maxminddb）、反向 DNS 工作线程、mmdb 下载
   engine.rs              AppState、500ms 采样 tick、快照、托盘提示、--probe
-  commands.rs            Tauri 命令（窗口、设置、连接、排行 get_rank、历史、时段下钻 get_period、导出、提权、结束进程）
+  commands.rs            Tauri 命令（窗口、设置、连接、排行、历史、时段下钻、按进程远程 IP、导出、提权、结束进程）
+  clash.rs               Mihomo / Clash 按来源拆分与可选控制 API 插件归因
+  webcfg.rs              内嵌前端静态服务 + 全量 HTTP API + 访问密钥 + 网页端口管理
   lib.rs / main.rs       应用装配：单实例、托盘、Mica、关闭到托盘
 ```
 

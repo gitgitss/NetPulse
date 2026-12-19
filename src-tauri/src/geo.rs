@@ -72,6 +72,86 @@ pub fn is_lan(ip: &IpAddr) -> bool {
     false
 }
 
+/// 自定义局域网规则：IP、IP:端口、端口（或 *:端口）
+#[derive(Clone, Copy, Debug)]
+enum LanRule {
+    Ip(IpAddr),
+    IpPort(IpAddr, u16),
+    Port(u16),
+}
+
+static LAN_RULES: LazyLock<std::sync::RwLock<Vec<LanRule>>> =
+    LazyLock::new(|| std::sync::RwLock::new(Vec::new()));
+
+fn parse_lan_rule(raw: &str) -> Option<LanRule> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = s.parse::<IpAddr>() {
+        return Some(LanRule::Ip(ip));
+    }
+    if let Some(inner) = s.strip_prefix('[').and_then(|x| x.strip_suffix(']')) {
+        if let Ok(ip) = inner.parse::<IpAddr>() {
+            return Some(LanRule::Ip(ip));
+        }
+        return None;
+    }
+    if let Some(p) = s.strip_prefix("*:") {
+        return p
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .map(LanRule::Port);
+    }
+    if let Ok(port) = s.parse::<u16>() {
+        return if port > 0 { Some(LanRule::Port(port)) } else { None };
+    }
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some((ip_s, port_s)) = rest.split_once("]:") {
+            if let (Ok(ip), Ok(port)) = (ip_s.parse::<IpAddr>(), port_s.parse::<u16>()) {
+                if port > 0 {
+                    return Some(LanRule::IpPort(ip, port));
+                }
+            }
+        }
+        return None;
+    }
+    if let Some((ip_s, port_s)) = s.rsplit_once(':') {
+        if !ip_s.contains(':') {
+            if let (Ok(ip), Ok(port)) = (ip_s.parse::<IpAddr>(), port_s.parse::<u16>()) {
+                if port > 0 {
+                    return Some(LanRule::IpPort(ip, port));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 设置页保存后更新自定义局域网规则
+pub fn set_lan_rules(rules: &[String]) {
+    let parsed: Vec<LanRule> = rules.iter().filter_map(|s| parse_lan_rule(s)).collect();
+    if let Ok(mut w) = LAN_RULES.write() {
+        *w = parsed;
+    }
+}
+
+/// 是否属于局域网（含自定义 IP:端口 / IP / 端口 规则）
+pub fn is_lan_endpoint(ip: &IpAddr, port: Option<u16>) -> bool {
+    if is_lan(ip) {
+        return true;
+    }
+    let Ok(rules) = LAN_RULES.read() else {
+        return false;
+    };
+    rules.iter().any(|r| match *r {
+        LanRule::Ip(x) => x == *ip,
+        LanRule::IpPort(x, p) => x == *ip && port == Some(p),
+        LanRule::Port(p) => port == Some(p),
+    })
+}
+
 pub struct GeoStore {
     pub city: Option<Reader<Vec<u8>>>,
     pub asn: Option<Reader<Vec<u8>>>,

@@ -25,6 +25,18 @@ pub struct Settings {
     pub tray_tooltip: bool,
     /// 不统计也不显示这些进程（进程名，不含路径，忽略大小写）
     pub excluded_processes: Vec<String>,
+    /// 自定义局域网规则：每项可为 IP、IP:端口、单独端口；命中的远端端点计入局域网
+    pub lan_rules: Vec<String>,
+    /// 已安装的插件标识（在设置页「插件」中勾选安装）
+    pub plugins: Vec<String>,
+    /// 网页配置服务：启用后在本机开一个 HTTP 配置端口，可不打开主窗口直接用浏览器访问
+    pub web_console_enabled: bool,
+    /// 网页配置服务监听端口
+    pub web_console_port: u16,
+    /// 网页配置服务是否允许局域网访问（true = 0.0.0.0，false = 仅 127.0.0.1）
+    pub web_console_lan: bool,
+    /// 网页配置服务访问密钥；留空则不校验
+    pub web_console_token: String,
 }
 
 impl Default for Settings {
@@ -40,6 +52,12 @@ impl Default for Settings {
             geoip_enabled: true,
             tray_tooltip: true,
             excluded_processes: Vec::new(),
+            lan_rules: Vec::new(),
+            plugins: Vec::new(),
+            web_console_enabled: false,
+            web_console_port: 17890,
+            web_console_lan: true,
+            web_console_token: String::new(),
         }
     }
 }
@@ -60,6 +78,38 @@ impl Settings {
             .map(|s| s.trim().trim_end_matches(".exe").to_string())
             .filter(|s| !s.is_empty() && seen.insert(s.to_ascii_lowercase()))
             .collect();
+        let mut seen_rules = std::collections::HashSet::new();
+        let mut rules = Vec::new();
+        for raw in &self.lan_rules {
+            for part in raw.split(|c| c == '\n' || c == '\r' || c == ',' || c == ';') {
+                let s = part.trim();
+                if s.is_empty() {
+                    continue;
+                }
+                if seen_rules.insert(s.to_ascii_lowercase()) {
+                    rules.push(s.to_string());
+                }
+            }
+        }
+        self.lan_rules = rules;
+        let mut seen_plugins = std::collections::HashSet::new();
+        self.plugins = self
+            .plugins
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && seen_plugins.insert(s.clone()))
+            .collect();
+        if self.web_console_port < 1024 {
+            self.web_console_port = 17890;
+        }
+        self.web_console_token = self.web_console_token.trim().to_string();
+        if self.web_console_token.chars().count() > 128 {
+            self.web_console_token = self.web_console_token.chars().take(128).collect();
+        }
+    }
+
+    pub fn has_plugin(&self, id: &str) -> bool {
+        self.plugins.iter().any(|p| p.eq_ignore_ascii_case(id))
     }
 
     pub fn is_excluded(&self, name: &str) -> bool {

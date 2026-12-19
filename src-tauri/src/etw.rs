@@ -1,12 +1,12 @@
 use crate::util::{now_ms, Pair, Split};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ptr;
 use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, RwLock};
 use std::thread::JoinHandle;
 use windows::core::{GUID, PCWSTR, PWSTR};
 use windows::Win32::System::Diagnostics::Etw::*;
@@ -51,6 +51,16 @@ pub struct Collector {
 
 pub static COLLECTOR: LazyLock<Mutex<Collector>> = LazyLock::new(|| Mutex::new(Collector::default()));
 static ALIVE: AtomicBool = AtomicBool::new(false);
+/// 本机网卡当前 IP 集合：用来判定 ETW 事件哪一端是本机、哪一端是远端
+/// （接收事件的 saddr / daddr 方向并不总是与发送事件一致，尤其入站连接）
+static LOCAL_IPS: LazyLock<RwLock<HashSet<IpAddr>>> =
+    LazyLock::new(|| RwLock::new(HashSet::new()));
+
+pub fn set_local_ips(ips: Vec<IpAddr>) {
+    if let Ok(mut w) = LOCAL_IPS.write() {
+        *w = ips.into_iter().collect();
+    }
+}
 
 fn bump<K: std::hash::Hash + Eq>(map: &mut HashMap<K, Pair>, k: K, rx: u64, tx: u64) {
     let e = map.entry(k).or_default();
@@ -137,34 +147,48 @@ unsafe extern "system" fn etw_cb(record: *mut EVENT_RECORD) {
     if is_loopback(&saddr) || is_loopback(&daddr) {
         return;
     }
+    // 依据本机网卡 IP 判定方向：入站连接事件里本地/远端字段可能与出站相反
+    let (remote_ip, remote_port, local_ip, local_port) = match LOCAL_IPS.read() {
+        Ok(local) => {
+            let s_local = local.contains(&saddr);
+            let d_local = local.contains(&daddr);
+            if d_local && !s_local {
+                (saddr, sport, daddr, dport)
+            } else {
+                (daddr, dport, saddr, sport)
+            }
+        }
+        Err(_) => (daddr, dport, saddr, sport),
+    };
     let Ok(mut c) = COLLECTOR.lock() else {
         return;
     };
     let now = now_ms();
     let (dx, dy) = if is_tx { (0u64, size) } else { (size, 0u64) };
-    // 分类：目的地址为私网/保留地址，或与本机网卡同一 /64 前缀（IPv6），或广播/组播等非可追踪地址 → 局域网
-    let lan = !is_trackable(&daddr) || crate::geo::is_lan(&daddr);
+    // 分类：远端地址为私网/保留地址，或命中自定义局域网规则，或广播/组播等非可追踪地址 → 局域网
+    let lan = !is_trackable(&remote_ip)
+        || crate::geo::is_lan_endpoint(&remote_ip, Some(remote_port));
 
     c.cum_total.add_side(lan, dx, dy);
     c.d.total.add_side(lan, dx, dy);
 
-    bump_split(&mut c.cum_local, saddr, lan, dx, dy);
-    bump_split(&mut c.d.local, saddr, lan, dx, dy);
+    bump_split(&mut c.cum_local, local_ip, lan, dx, dy);
+    bump_split(&mut c.d.local, local_ip, lan, dx, dy);
     bump_split(&mut c.cum_proc, pid, lan, dx, dy);
     bump_split(&mut c.d.proc, pid, lan, dx, dy);
 
-    if is_trackable(&daddr) {
-        bump(&mut c.cum_remote, daddr, dx, dy);
-        bump(&mut c.d.remote, daddr, dx, dy);
+    if is_trackable(&remote_ip) {
+        bump(&mut c.cum_remote, remote_ip, dx, dy);
+        bump(&mut c.d.remote, remote_ip, dx, dy);
         let key = FlowKey {
             pid,
-            ip: daddr,
-            port: dport,
+            ip: remote_ip,
+            port: remote_port,
             proto: if is_udp { 1 } else { 0 },
         };
         let ce = c.cum_flow.entry(key).or_insert_with(|| FlowVal {
-            local_ip: Some(saddr),
-            local_port: sport,
+            local_ip: Some(local_ip),
+            local_port,
             first_seen: now,
             last_seen: now,
             ..Default::default()
@@ -174,8 +198,8 @@ unsafe extern "system" fn etw_cb(record: *mut EVENT_RECORD) {
         ce.last_seen = now;
 
         let de = c.d.flow.entry(key).or_insert_with(|| FlowVal {
-            local_ip: Some(saddr),
-            local_port: sport,
+            local_ip: Some(local_ip),
+            local_port,
             first_seen: now,
             last_seen: now,
             ..Default::default()

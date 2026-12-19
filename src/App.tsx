@@ -1,6 +1,15 @@
 import { useCallback, useEffect, useState } from 'react';
-import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import { cmd, splitTotal, type MetaInfo, type Settings, type Snapshot, type SplitPoint } from './api';
+import {
+  cmd,
+  isWeb,
+  listenSettings,
+  listenTick,
+  splitTotal,
+  type MetaInfo,
+  type Settings,
+  type Snapshot,
+  type SplitPoint,
+} from './api';
 import { fmtRate } from './format';
 import Overview from './pages/Overview';
 import Connections from './pages/Connections';
@@ -60,7 +69,8 @@ export default function App() {
   const [elevErr, setElevErr] = useState<string | null>(null);
 
   useEffect(() => {
-    let un: UnlistenFn | undefined;
+    let un: (() => void) | undefined;
+    let unSettings: (() => void) | undefined;
     let disposed = false;
     (async () => {
       try {
@@ -72,8 +82,9 @@ export default function App() {
         applyTheme(s.theme);
         applyAccent(m.accent);
         document.documentElement.dataset.mica = m.mica ? '1' : '0';
-        un = await listen<Snapshot>('tick', (e) => {
-          const p = e.payload;
+        // 桌面端走 Tauri 事件；网页端走 HTTP 轮询，回调协议保持一致
+        un = await listenTick((p) => {
+          if (disposed) return;
           setSnap(p);
           setMeta((prev) => (prev ? { ...prev, etw_active: p.etw_active, etw_error: p.etw_error } : prev));
           setPoints((prev) => {
@@ -81,6 +92,12 @@ export default function App() {
             if (next.length > 62) next.splice(0, next.length - 62);
             return next;
           });
+        });
+        // 网页配置台修改设置后，桌面端同步更新
+        unSettings = await listenSettings((s2) => {
+          if (disposed) return;
+          setSettings(s2);
+          applyTheme(s2.theme);
         });
       } catch (err) {
         console.error(err);
@@ -95,6 +112,7 @@ export default function App() {
     return () => {
       disposed = true;
       un?.();
+      unSettings?.();
       document.removeEventListener('contextmenu', onCtx);
     };
   }, []);
@@ -139,12 +157,12 @@ export default function App() {
   const totalRate = splitTotal(snap?.rate);
 
   return (
-    <div className="app">
+    <div className={`app ${isWeb ? 'web-mode' : ''}`}>
       <header
         className="titlebar"
         data-tauri-drag-region
         onDoubleClick={() => {
-          cmd.winToggleMaximize().catch(() => {});
+          if (!isWeb) cmd.winToggleMaximize().catch(() => {});
         }}
       >
         <div className="titlebar-left" data-tauri-drag-region>

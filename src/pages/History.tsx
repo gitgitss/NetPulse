@@ -12,6 +12,12 @@ type Drill =
   | { kind: 'day'; date: string; start: number; end: number }
   | { kind: 'hour'; hour: number; day?: { date: string; start: number; end: number } };
 
+interface ProcTarget {
+  name: string;
+  start: number;
+  end: number;
+}
+
 interface ChartItem {
   label: string;
   rx: number;
@@ -106,11 +112,15 @@ function BreakdownTable({
   binary,
   nameHeader,
   empty,
+  onRowClick,
+  selectedName,
 }: {
   rows: KeyStat[];
   binary: boolean;
   nameHeader: string;
   empty: string;
+  onRowClick?: (name: string) => void;
+  selectedName?: string | null;
 }) {
   const sumRows = rows.slice(0, 100).reduce((s, r) => s + r.rx + r.tx, 0);
   return (
@@ -154,8 +164,16 @@ function BreakdownTable({
             const wrx = Math.max(0, r.rx - lrx);
             const wtx = Math.max(0, r.tx - ltx);
             return (
-              <tr key={r.name}>
-                <td className="mono">{r.name}</td>
+              <tr
+                key={r.name}
+                className={`${onRowClick ? 'row-click' : ''} ${selectedName === r.name ? 'row-open' : ''}`}
+                onClick={onRowClick ? () => onRowClick(r.name) : undefined}
+                title={onRowClick ? '点击查看该进程访问不同远程 IP 的流量排行' : undefined}
+              >
+                <td className="mono">
+                  {r.name}
+                  {onRowClick && selectedName === r.name && <span className="proc-open-tag"> · 已展开</span>}
+                </td>
                 <td className="num rx">{lrx > 0 ? fmtBytes(lrx, binary) : '—'}</td>
                 <td className="num tx">{ltx > 0 ? fmtBytes(ltx, binary) : '—'}</td>
                 <td className="num rx">{wrx > 0 ? fmtBytes(wrx, binary) : '—'}</td>
@@ -178,6 +196,77 @@ function BreakdownTable({
         <div className="muted small pad">仅显示前 100 项（共 {rows.length} 项），完整数据可导出 CSV 查看</div>
       )}
     </>
+  );
+}
+
+function ProcRemoteTable({
+  processName,
+  startHour,
+  endHour,
+  binary,
+  onClose,
+}: {
+  processName: string;
+  startHour: number;
+  endHour: number;
+  binary: boolean;
+  onClose?: () => void;
+}) {
+  const [rows, setRows] = useState<KeyStat[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    setLoading(true);
+    setErr(null);
+    cmd
+      .getProcRemotes(processName, startHour, endHour)
+      .then((r) => {
+        if (alive) {
+          setRows(r);
+          setLoading(false);
+        }
+      })
+      .catch((e) => {
+        console.error(e);
+        if (alive) {
+          setRows([]);
+          setErr(String(e));
+          setLoading(false);
+        }
+      });
+    return () => {
+      alive = false;
+    };
+  }, [processName, startHour, endHour]);
+
+  return (
+    <div className="proc-remote-panel">
+      <div className="proc-remote-head">
+        <div>
+          <span className="cell-strong">{processName}</span>
+          <span className="muted small"> · 访问不同远程 IP / 域名的流量排行</span>
+        </div>
+        {onClose && (
+          <button className="btn" onClick={onClose}>
+            收起
+          </button>
+        )}
+      </div>
+      {loading ? (
+        <div className="empty-inline">正在加载该进程的远程 IP 明细…</div>
+      ) : err ? (
+        <div className="empty-inline">{err}</div>
+      ) : (
+        <BreakdownTable
+          rows={rows}
+          binary={binary}
+          nameHeader="远程 IP / 域名"
+          empty="该时段暂无该进程按远程目标统计的流量（此明细从当前版本开始采集，旧历史无法反推；mihomo-* 的逐目标明细需在设置页「插件」中安装可选的 Mihomo / Clash 目标归因）"
+        />
+      )}
+    </div>
   );
 }
 
@@ -237,6 +326,8 @@ export default function History({ settings }: Props) {
   const [period, setPeriod] = useState<PeriodData | null>(null);
   const [pLoading, setPLoading] = useState(false);
   const [pTab, setPTab] = useState<Tab>('proc');
+  const [drillProc, setDrillProc] = useState<ProcTarget | null>(null);
+  const [mainProc, setMainProc] = useState<ProcTarget | null>(null);
 
   const loadHistory = useCallback(async (d: number) => {
     try {
@@ -301,6 +392,14 @@ export default function History({ settings }: Props) {
       alive = false;
     };
   }, [drill]);
+
+  useEffect(() => {
+    setDrillProc(null);
+  }, [drill, pTab]);
+
+  useEffect(() => {
+    setMainProc(null);
+  }, [tab, days]);
 
   const daysData = data?.days ?? [];
 
@@ -426,6 +525,22 @@ export default function History({ settings }: Props) {
     if (!h) return;
     setDrill({ kind: 'hour', hour: h.hour });
     setPTab('proc');
+  };
+
+  const openDrillProc = (name: string) => {
+    if (!drill) return;
+    const [s, e] = drill.kind === 'day' ? [drill.start, drill.end] : [drill.hour, drill.hour];
+    setDrillProc((prev) => (prev?.name === name ? null : { name, start: s, end: e }));
+  };
+
+  const openMainProc = (name: string) => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const curHour = nowSec - (nowSec % 3600);
+    setMainProc((prev) =>
+      prev?.name === name
+        ? null
+        : { name, start: curHour - days * 86400, end: curHour },
+    );
   };
 
   const tabLabel = TABS.find((t) => t.id === tab)?.label ?? tab;
@@ -700,6 +815,9 @@ export default function History({ settings }: Props) {
                     </button>
                   ))}
                 </div>
+                {pTab === 'proc' && (
+                  <div className="muted small proc-hint">点击任意进程行，查看该进程在该时段访问不同远程 IP 的流量排行</div>
+                )}
                 <BreakdownTable
                   rows={period[pTab]}
                   binary={binary}
@@ -719,7 +837,18 @@ export default function History({ settings }: Props) {
                         ? '该时段没有进程级流量数据（需要 ETW 管理员权限采集）'
                         : '该时段暂无数据'
                   }
+                  onRowClick={pTab === 'proc' ? openDrillProc : undefined}
+                  selectedName={pTab === 'proc' ? drillProc?.name : null}
                 />
+                {pTab === 'proc' && drillProc && (
+                  <ProcRemoteTable
+                    processName={drillProc.name}
+                    startHour={drillProc.start}
+                    endHour={drillProc.end}
+                    binary={binary}
+                    onClose={() => setDrillProc(null)}
+                  />
+                )}
               </div>
             </>
           ) : (
@@ -740,6 +869,7 @@ export default function History({ settings }: Props) {
             </button>
           ))}
         </div>
+        {tab === 'proc' && <div className="muted small proc-hint">点击任意进程行，查看该进程在该时段访问不同远程 IP 的流量排行</div>}
         <BreakdownTable
           rows={rows}
           binary={binary}
@@ -753,11 +883,22 @@ export default function History({ settings }: Props) {
                 ? '正在加载…'
                 : '该时间范围内暂无数据'
           }
+          onRowClick={tab === 'proc' ? openMainProc : undefined}
+          selectedName={tab === 'proc' ? mainProc?.name : null}
         />
+        {tab === 'proc' && mainProc && (
+          <ProcRemoteTable
+            processName={mainProc.name}
+            startHour={mainProc.start}
+            endHour={mainProc.end}
+            binary={binary}
+            onClose={() => setMainProc(null)}
+          />
+        )}
       </section>
 
       <div className="footnote muted small">
-        历史数据每 5 秒写入一次 SQLite（traffic.db），按小时聚合、按本地时间展示日期；127.0.0.1 等回环流量不计入；局域网 / 外网按远端地址划分；升级前已落盘的历史数据已按当时的远端 IP 记录回填局域网 / 外网占比（缺少逐条远端信息的进程 / 网卡 / Wi-Fi 明细按所属时段或范围的同一占比折算）。由于系统代理会把远端流量归到代理进程名下，按进程统计里会看到代理程序的流量较大，这是正常现象。
+        历史数据每 5 秒写入一次 SQLite（traffic.db），按小时聚合、按本地时间展示日期；127.0.0.1 等回环流量不计入；局域网 / 外网按远端地址划分；升级前已落盘的历史数据已按当时的远端 IP 记录回填局域网 / 外网占比（缺少逐条远端信息的进程 / 网卡 / Wi-Fi 明细按所属时段或范围的同一占比折算）。由于系统代理会把远端流量归到代理进程名下，按进程统计里会看到代理程序的流量较大，这是正常现象。设置页「局域网规则」可按 IP:端口、IP 或端口自定义哪些远端端点计入局域网；在「按进程」列表点击某个进程行，可展开该进程在该时段访问不同远程 IP / 域名的流量排行（从当前版本开始采集，旧历史无法反推）。mihomo 进程已内置按来源拆分为 mihomo-本机、mihomo-局域网IP（旧历史里未拆分的 mihomo 记录已归入 mihomo-本机）；在设置页「插件」中安装可选的 Mihomo / Clash 目标归因后，点击对应 mihomo-* 行可进一步查看该来源访问的具体远程 IP / 域名。
       </div>
     </div>
   );

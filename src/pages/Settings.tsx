@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { cmd, type GeoStatus, type MetaInfo, type Settings } from '../api';
+import { cmd, isWeb, type ClashStatus, type GeoStatus, type MetaInfo, type Settings, type WebConsoleStatus } from '../api';
 
 interface Props {
   settings: Settings;
@@ -48,9 +48,30 @@ function parseExcluded(text: string): string[] {
   return out;
 }
 
+function parseLanRules(text: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of text.split(/\r?\n|,|;/)) {
+    const s = raw.trim();
+    if (!s) continue;
+    const k = s.toLowerCase();
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(s);
+  }
+  return out;
+}
+
 export default function SettingsPage({ settings, meta, onApply, onAutostart, onElevate }: Props) {
   const [excludedText, setExcludedText] = useState(settings.excluded_processes.join('\n'));
+  const [lanRulesText, setLanRulesText] = useState((settings.lan_rules ?? []).join('\n'));
   const [retentionText, setRetentionText] = useState(String(settings.retention_days));
+  const [webPortText, setWebPortText] = useState(String(settings.web_console_port ?? 17890));
+  const [webTokenText, setWebTokenText] = useState(settings.web_console_token ?? '');
+  const [webStatus, setWebStatus] = useState<WebConsoleStatus | null>(null);
+  const [fwBusy, setFwBusy] = useState(false);
+  const [fwMsg, setFwMsg] = useState<string | null>(null);
+  const [copyMsg, setCopyMsg] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [savedAt, setSavedAt] = useState(0);
   const [err, setErr] = useState<string | null>(null);
@@ -59,6 +80,7 @@ export default function SettingsPage({ settings, meta, onApply, onAutostart, onE
   const [geo, setGeo] = useState<GeoStatus | null>(null);
   const [geoBusy, setGeoBusy] = useState(false);
   const [geoMsg, setGeoMsg] = useState<string | null>(null);
+  const [clashStatus, setClashStatus] = useState<ClashStatus | null>(null);
 
   // 保存序列号：只让最后一次保存的结果生效，避免快速连续点击时旧响应覆盖新状态
   const seqRef = useRef(0);
@@ -108,9 +130,82 @@ export default function SettingsPage({ settings, meta, onApply, onAutostart, onE
   }, [settings.retention_days]);
 
   useEffect(() => {
+    setWebPortText(String(settings.web_console_port ?? 17890));
+  }, [settings.web_console_port]);
+
+  useEffect(() => {
+    setWebTokenText(settings.web_console_token ?? '');
+  }, [settings.web_console_token]);
+
+  const excludedKey = (settings.excluded_processes ?? []).join('\n');
+  useEffect(() => {
+    setExcludedText(excludedKey);
+  }, [excludedKey]);
+
+  const lanRulesKey = (settings.lan_rules ?? []).join('\n');
+  useEffect(() => {
+    setLanRulesText(lanRulesKey);
+  }, [lanRulesKey]);
+
+  // 网页配置服务运行状态轮询
+  useEffect(() => {
+    let alive = true;
+    const load = () => {
+      cmd
+        .getWebConsoleStatus()
+        .then((s) => {
+          if (alive) setWebStatus(s);
+        })
+        .catch(() => {});
+    };
+    load();
+    const id = window.setInterval(load, 1500);
+    return () => {
+      alive = false;
+      window.clearInterval(id);
+    };
+  }, []);
+
+  // 网页配置端口：输入停止 0.6 秒后自动保存（1024–65535 的合法整数）
+  useEffect(() => {
+    const n = Number(webPortText);
+    if (!Number.isInteger(n) || n < 1024 || n > 65535) return;
+    if (n === latestRef.current.web_console_port) return;
+    const id = window.setTimeout(() => apply({ web_console_port: n }), 600);
+    return () => window.clearTimeout(id);
+  }, [webPortText, apply]);
+
+  // 网页配置访问密钥：输入停止 0.6 秒后自动保存（trim 后对比）
+  useEffect(() => {
+    const t = webTokenText.trim();
+    if (t === (latestRef.current.web_console_token ?? '')) return;
+    const id = window.setTimeout(() => apply({ web_console_token: t }), 600);
+    return () => window.clearTimeout(id);
+  }, [webTokenText, apply]);
+
+  useEffect(() => {
     cmd.geoipStatus()
       .then(setGeo)
       .catch(() => {});
+  }, []);
+
+  // 插件状态（Clash 控制 API 连接情况）
+  useEffect(() => {
+    let alive = true;
+    const load = () => {
+      cmd
+        .getClashStatus()
+        .then((s) => {
+          if (alive) setClashStatus(s);
+        })
+        .catch(() => {});
+    };
+    load();
+    const id = window.setInterval(load, 2000);
+    return () => {
+      alive = false;
+      window.clearInterval(id);
+    };
   }, []);
 
   // 保留天数：输入停止 0.5 秒后自动保存（仅在 7–3650 的合法整数时）
@@ -129,6 +224,14 @@ export default function SettingsPage({ settings, meta, onApply, onAutostart, onE
     const id = window.setTimeout(() => apply({ excluded_processes: list }), 600);
     return () => window.clearTimeout(id);
   }, [excludedText, apply]);
+
+  // 自定义局域网规则：输入停止 0.6 秒后自动保存
+  useEffect(() => {
+    const list = parseLanRules(lanRulesText);
+    if (JSON.stringify(list) === JSON.stringify(latestRef.current.lan_rules ?? [])) return;
+    const id = window.setTimeout(() => apply({ lan_rules: list }), 600);
+    return () => window.clearTimeout(id);
+  }, [lanRulesText, apply]);
 
   const toggleAutostart = async (enable: boolean) => {
     setAutoBusy(true);
@@ -156,6 +259,60 @@ export default function SettingsPage({ settings, meta, onApply, onAutostart, onE
       setGeoBusy(false);
     }
   };
+
+  const toggleClashPlugin = (enable: boolean) => {
+    const set = new Set(latestRef.current.plugins ?? []);
+    if (enable) set.add('mihomo-source');
+    else set.delete('mihomo-source');
+    apply({ plugins: Array.from(set) });
+  };
+  const clashInstalled = (settings.plugins ?? []).includes('mihomo-source');
+
+  const allowWebFirewall = async () => {
+    setFwBusy(true);
+    setFwMsg(null);
+    try {
+      const msg = await cmd.webConsoleFirewall();
+      setFwMsg(msg);
+    } catch (e) {
+      setFwMsg(String(e));
+    } finally {
+      setFwBusy(false);
+    }
+  };
+
+  const copyWebUrl = async () => {
+    const urls = webStatus?.urls ?? [];
+    const first = urls[0];
+    if (!first) return;
+    let ok = false;
+    try {
+      await navigator.clipboard.writeText(first);
+      ok = true;
+    } catch {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = first;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {
+        ok = false;
+      }
+    }
+    setCopyMsg(ok ? `已复制：${first}` : '复制失败，请手动选择地址复制');
+    window.setTimeout(() => setCopyMsg(null), 3000);
+  };
+
+  const webPortNum = Number(webPortText);
+  const webPortDirty =
+    !Number.isInteger(webPortNum) ||
+    webPortNum < 1024 ||
+    webPortNum > 65535 ||
+    webPortNum !== settings.web_console_port;
 
   return (
     <div className="page page-scroll">
@@ -225,6 +382,130 @@ export default function SettingsPage({ settings, meta, onApply, onAutostart, onE
         </section>
 
         <section className="card set-card">
+          <h2>网页配置端口</h2>
+          <div className="set-row">
+            <div>
+              <div className="set-label">
+                启用网页配置服务{' '}
+                <span
+                  className={`pill ${
+                    webStatus?.running ? 'pill-ok' : settings.web_console_enabled ? 'pill-warn' : ''
+                  }`}
+                >
+                  {webStatus?.running ? '运行中' : settings.web_console_enabled ? '未运行' : '未启用'}
+                </span>
+              </div>
+              <div className="set-desc">
+                在 NetPulse 后台进程内开启网页访问端口：不用打开桌面主窗口，用浏览器即可使用与桌面端完全一致的全部界面与功能（总览、连接、历史、设置）。服务随主程序运行（托盘常驻即可），完全退出主程序后停止。
+              </div>
+            </div>
+            <Toggle
+              checked={settings.web_console_enabled}
+              onChange={(v) => apply({ web_console_enabled: v })}
+            />
+          </div>
+          <div className="set-row">
+            <div>
+              <div className="set-label">服务状态</div>
+              <div className="set-desc">
+                {webStatus
+                  ? webStatus.running
+                    ? `监听端口 ${webStatus.port} · ${
+                        webStatus.lan ? '允许局域网访问（0.0.0.0）' : '仅本机 127.0.0.1'
+                      }${webStatus.token_set ? ' · 已设置访问密钥' : ' · 未设置访问密钥'}`
+                    : webStatus.error
+                      ? `未运行：${webStatus.error}`
+                      : '已启用但尚未启动'
+                  : '获取状态中…'}
+              </div>
+              {webStatus && webStatus.urls.length > 0 && (
+                <div className="url-list">
+                  {webStatus.urls.map((u) => (
+                    <div key={u} className="mono set-path">
+                      {u}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {copyMsg && <div className="set-msg">{copyMsg}</div>}
+            </div>
+            <button className="btn" disabled={!webStatus || webStatus.urls.length === 0} onClick={copyWebUrl}>
+              复制地址
+            </button>
+          </div>
+          <div className="set-row">
+            <div>
+              <div className="set-label">监听端口</div>
+              <div className="set-desc">
+                1024–65535，默认 17890。修改后保存即自动重启监听；如果通过网页本身修改端口，页面会断开，需要用新地址重新打开。
+              </div>
+            </div>
+            <div className="inline-field">
+              <input
+                type="number"
+                className="input num-input"
+                min={1024}
+                max={65535}
+                value={webPortText}
+                onChange={(e) => setWebPortText(e.target.value)}
+                onBlur={() => {
+                  const n = Number(webPortText);
+                  if (!Number.isInteger(n) || n < 1024 || n > 65535) {
+                    setWebPortText(String(latestRef.current.web_console_port ?? 17890));
+                  }
+                }}
+              />
+            </div>
+          </div>
+          <div className="set-row">
+            <div>
+              <div className="set-label">允许局域网访问</div>
+              <div className="set-desc">
+                开启时监听 0.0.0.0，同一局域网的其他设备可通过本机 IP 访问；关闭时仅本机 127.0.0.1 可访问。切换后监听会立即重建。
+              </div>
+            </div>
+            <Toggle
+              checked={settings.web_console_lan}
+              onChange={(v) => apply({ web_console_lan: v })}
+            />
+          </div>
+          <div className="set-row">
+            <div>
+              <div className="set-label">访问密钥</div>
+              <div className="set-desc">
+                留空表示不校验；设置后打开网页或其他设备访问时需要输入该密钥（也可在链接后加 ?key=密钥）。只保护 /api 接口，修改后自动保存并立即生效。
+              </div>
+            </div>
+            <input
+              type="text"
+              className="input text-input"
+              placeholder="留空则不校验"
+              autoComplete="off"
+              spellCheck={false}
+              value={webTokenText}
+              onChange={(e) => setWebTokenText(e.target.value)}
+            />
+          </div>
+          <div className="set-row">
+            <div>
+              <div className="set-label">Windows 防火墙放行</div>
+              <div className="set-desc">
+                如果要从局域网其他设备访问，需要放行当前端口的 TCP 入站规则（规则名：NetPulse Web Config）。
+                {!meta.admin && ' 当前为受限模式，需要管理员身份运行后才能添加防火墙规则。'}
+              </div>
+              {fwMsg && <div className="set-msg">{fwMsg}</div>}
+            </div>
+            <button
+              className="btn"
+              disabled={fwBusy || !settings.web_console_enabled || webPortDirty}
+              onClick={allowWebFirewall}
+            >
+              {fwBusy ? '正在放行…' : '放行当前端口'}
+            </button>
+          </div>
+        </section>
+
+        <section className="card set-card">
           <h2>历史数据</h2>
           <div className="set-row">
             <div>
@@ -253,11 +534,45 @@ export default function SettingsPage({ settings, meta, onApply, onAutostart, onE
             <div>
               <div className="set-label">数据目录</div>
               <div className="mono set-path">{meta.data_dir}</div>
-              <div className="set-desc">traffic.db（SQLite，小时聚合表）、settings.json、geoip/（GeoLite2 数据库）</div>
+              <div className="set-desc">
+                traffic.db（SQLite，小时聚合表）、settings.json、geoip/（GeoLite2 数据库）
+                {isWeb && '；网页端无法直接打开运行主机上的目录，请在桌面端点击「打开目录」'}
+              </div>
             </div>
-            <button className="btn" onClick={() => cmd.openDataDir().catch(() => {})}>
+            <button
+              className="btn"
+              disabled={isWeb}
+              title={isWeb ? '网页端无法打开运行主机上的目录' : '打开数据目录'}
+              onClick={() => cmd.openDataDir().catch(() => {})}
+            >
               打开目录
             </button>
+          </div>
+        </section>
+
+        <section className="card set-card">
+          <h2>插件</h2>
+          <div className="set-row">
+            <div>
+              <div className="set-label">
+                Mihomo / Clash 目标归因（可选）{' '}
+                <span className={`pill ${clashInstalled ? (clashStatus?.connected ? 'pill-ok' : 'pill-warn') : ''}`}>
+                  {clashInstalled ? (clashStatus?.connected ? '已安装 · 已连接' : '已安装 · 等待 Clash') : '未安装'}
+                </span>
+              </div>
+              <div className="set-desc">
+                按来源拆分 mihomo（mihomo-本机、mihomo-局域网IP）已内置，无需安装插件即可在总览进程排行、历史「按进程」和连接页看到。仅在需要进一步知道「每个客户端具体访问了哪些远程 IP / 域名」时再安装本插件：通过 Clash 控制 API 读取 /connections 的 sourceIP 与目标元数据，为历史页点击 mihomo-* 行提供逐目标流量排行，并用 API 来源比例校正外网拆分。自动发现 Clash
+                Verge 的命名管道或本地 external-controller，无需手动填写密钥；勾选即安装并立即生效，关闭即卸载。插件只对安装后的新流量生效，旧历史无法反推。
+              </div>
+              {clashInstalled && (
+                <div className="set-desc mono">
+                  状态：{clashStatus?.connected ? `已连接 ${clashStatus.endpoint}` : '未检测到 Clash 控制 API'}
+                  {' · '}活跃连接 {clashStatus?.active_connections ?? 0}
+                  {' · '}监听端口 {(clashStatus?.listen_ports ?? []).slice(0, 6).join(', ') || '—'}
+                </div>
+              )}
+            </div>
+            <Toggle checked={clashInstalled} onChange={toggleClashPlugin} />
           </div>
         </section>
 
@@ -297,6 +612,24 @@ export default function SettingsPage({ settings, meta, onApply, onAutostart, onE
               <div className="set-desc">托盘图标提示中显示「↓ 下载 · ↑ 上传」（局域网 + 外网合计）</div>
             </div>
             <Toggle checked={settings.tray_tooltip} onChange={(v) => apply({ tray_tooltip: v })} />
+          </div>
+        </section>
+
+        <section className="card set-card">
+          <h2>局域网规则</h2>
+          <div className="set-col">
+            <div className="set-label">局域网:端口</div>
+            <textarea
+              className="input textarea mono"
+              rows={5}
+              placeholder={'每行一个规则，例如：\n192.168.1.10:445\n100.64.1.2:8080\n*:5353\n203.0.113.8'}
+              spellCheck={false}
+              value={lanRulesText}
+              onChange={(e) => setLanRulesText(e.target.value)}
+            />
+            <div className="set-desc">
+              每行一个规则，命中后该远端端点按局域网统计（显示在局域网栏）：支持 IP:端口（IPv6 写成 [地址]:端口）、单个 IP，或只写端口（8080 / *:8080 表示所有远端该端口）。换行、逗号或分号分隔均可；忽略大小写；停止输入后自动保存，立即影响实时速率、连接页的局域网标记、进程 / 网卡 / Wi-Fi / 远程 IP 排行，以及此后写入的历史流量。规则调整不会回溯重算此前已经按旧口径落盘的历史数据。
+            </div>
           </div>
         </section>
 

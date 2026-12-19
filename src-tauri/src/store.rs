@@ -35,7 +35,7 @@ pub struct KeyStat {
 }
 
 /// 排行聚合键：(维度, 范围名, 目标, 名称)
-/// 维度 skind：0 = 全部，1 = 按网卡，2 = 按 Wi-Fi（SSID）；维度 0 的范围名为空串
+/// 维度 skind：0 = 全部，1 = 按网卡，2 = 按 Wi-Fi（SSID），3 = 按进程的远程 IP（scope = 进程名）
 /// 目标 target：0 = 进程名，1 = 远程 IP
 pub type RankKey = (u8, String, u8, String);
 
@@ -111,12 +111,21 @@ fn upsert_named(tx: &Transaction, table: &str, hour: i64, name: &str, s: &Split)
     Ok(())
 }
 
-fn upsert_remote(tx: &Transaction, hour: i64, name: &str, p: &Pair) -> rusqlite::Result<()> {
+fn upsert_remote(tx: &Transaction, hour: i64, name: &str, s: &Split) -> rusqlite::Result<()> {
+    let t = s.total();
     tx.prepare_cached(
-        "INSERT INTO remote_hourly(hour, name, rx, tx) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(hour, name) DO UPDATE SET rx = rx + excluded.rx, tx = tx + excluded.tx",
+        "INSERT INTO remote_hourly(hour, name, rx, tx, lan_rx, lan_tx) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(hour, name) DO UPDATE SET rx = rx + excluded.rx, tx = tx + excluded.tx,
+             lan_rx = lan_rx + excluded.lan_rx, lan_tx = lan_tx + excluded.lan_tx",
     )?
-    .execute(params![hour, name, p.rx as i64, p.tx as i64])?;
+    .execute(params![
+        hour,
+        name,
+        t.rx as i64,
+        t.tx as i64,
+        s.lan.rx as i64,
+        s.lan.tx as i64
+    ])?;
     Ok(())
 }
 
@@ -149,6 +158,7 @@ fn ensure_lan_columns(conn: &Connection) {
         "iface_hourly",
         "proc_hourly",
         "ssid_hourly",
+        "remote_hourly",
         "rank_hourly",
     ];
     for t in tables {
@@ -417,7 +427,200 @@ fn backfill_legacy_lan(conn: &mut Connection) {
     let _ = dbtx.commit();
 }
 
-/// 把数据库行映射为 KeyStat；无 lan 列的表（remote_hourly）按远程 IP 是否为局域网推导
+/// 旧版 remote_hourly 没有 LAN 列：按远端 IP 是否为局域网回填一次（meta.remote_lan_backfill_v1）
+fn backfill_remote_lan(conn: &Connection) {
+    let done: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM meta WHERE key = 'remote_lan_backfill_v1'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0);
+    if done > 0 {
+        return;
+    }
+    let Ok(mut st) =
+        conn.prepare("SELECT hour, name, rx, tx FROM remote_hourly WHERE lan_rx = 0 AND lan_tx = 0")
+    else {
+        return;
+    };
+    let mut rows: Vec<(i64, String, u64, u64)> = Vec::new();
+    if let Ok(iter) = st.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)? as u64,
+            r.get::<_, i64>(3)? as u64,
+        ))
+    }) {
+        for row in iter.flatten() {
+            rows.push(row);
+        }
+    }
+    for (hour, name, rx, tx) in rows {
+        if classify_lan(&name) {
+            let _ = conn.execute(
+                "UPDATE remote_hourly SET lan_rx = ?1, lan_tx = ?2 WHERE hour = ?3 AND name = ?4",
+                params![rx as i64, tx as i64, hour, name],
+            );
+        }
+    }
+    let _ = conn.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('remote_lan_backfill_v1', '1')",
+        [],
+    );
+}
+
+/// 判断是否为拆分前的原始 mihomo 进程名（已拆分的 mihomo-本机 / mihomo-<IP> 不算）
+fn is_legacy_mihomo_name(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    if n.starts_with("mihomo-") {
+        return false;
+    }
+    n.contains("mihomo") || n.starts_with("clash-meta")
+}
+
+/// 升级到「mihomo 按来源拆分」版本后，把旧历史里的原始 mihomo 进程行归并到 mihomo-本机，
+/// 避免历史页继续显示未拆分的 verge-mihomo.exe（旧数据无法反推来源，保守归入本机）。
+/// 只执行一次（meta.mihomo_split_backfill_v1）。
+fn backfill_mihomo_split(conn: &mut Connection) {
+    let done: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM meta WHERE key = 'mihomo_split_backfill_v1'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0);
+    if done > 0 {
+        return;
+    }
+    let Ok(tx) = conn.transaction() else {
+        return;
+    };
+    // proc_hourly
+    {
+        let collected = {
+            let Ok(mut st) = tx.prepare(
+                "SELECT hour, name, rx, tx, lan_rx, lan_tx FROM proc_hourly",
+            ) else {
+                return;
+            };
+            let mut del: Vec<(i64, String)> = Vec::new();
+            let mut agg: HashMap<i64, (i64, i64, i64, i64)> = HashMap::new();
+            if let Ok(iter) = st.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            }) {
+                for (hour, name, rx, tx, lrx, ltx) in iter.flatten() {
+                    if is_legacy_mihomo_name(&name) {
+                        let e = agg.entry(hour).or_default();
+                        e.0 = e.0.saturating_add(rx);
+                        e.1 = e.1.saturating_add(tx);
+                        e.2 = e.2.saturating_add(lrx);
+                        e.3 = e.3.saturating_add(ltx);
+                        del.push((hour, name));
+                    }
+                }
+            }
+            (del, agg)
+        };
+        let (del, agg) = collected;
+        for (hour, name) in del {
+            let _ = tx.execute(
+                "DELETE FROM proc_hourly WHERE hour = ?1 AND name = ?2",
+                params![hour, name],
+            );
+        }
+        for (hour, (rx, txv, lrx, ltx)) in agg {
+            let _ = tx.execute(
+                "INSERT INTO proc_hourly(hour, name, rx, tx, lan_rx, lan_tx)
+                 VALUES (?1, 'mihomo-本机', ?2, ?3, ?4, ?5)
+                 ON CONFLICT(hour, name) DO UPDATE SET
+                   rx = rx + excluded.rx, tx = tx + excluded.tx,
+                   lan_rx = lan_rx + excluded.lan_rx, lan_tx = lan_tx + excluded.lan_tx",
+                params![hour, rx, txv, lrx, ltx],
+            );
+        }
+    }
+    // rank_hourly：skind 0/1/2 的进程行（target=0）与 skind=3 的「进程 × 远程 IP」行
+    {
+        type RKey = (i64, i64, String, i64, String);
+        let collected = {
+            let Ok(mut st) = tx.prepare(
+                "SELECT hour, skind, scope, target, name, rx, tx, lan_rx, lan_tx FROM rank_hourly",
+            ) else {
+                return;
+            };
+            let mut del: Vec<RKey> = Vec::new();
+            let mut agg: HashMap<RKey, (i64, i64, i64, i64)> = HashMap::new();
+            if let Ok(iter) = st.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, i64>(8)?,
+                ))
+            }) {
+                for (hour, skind, scope, target, name, rx, tx, lrx, ltx) in iter.flatten() {
+                    let renamed = if skind == 3 {
+                        if is_legacy_mihomo_name(&scope) {
+                            Some((hour, skind, "mihomo-本机".to_string(), target, name.clone()))
+                        } else {
+                            None
+                        }
+                    } else if target == 0 && is_legacy_mihomo_name(&name) {
+                        Some((hour, skind, scope.clone(), target, "mihomo-本机".to_string()))
+                    } else {
+                        None
+                    };
+                    let Some(nk) = renamed else { continue };
+                    del.push((hour, skind, scope, target, name));
+                    let e = agg.entry(nk).or_default();
+                    e.0 = e.0.saturating_add(rx);
+                    e.1 = e.1.saturating_add(tx);
+                    e.2 = e.2.saturating_add(lrx);
+                    e.3 = e.3.saturating_add(ltx);
+                }
+            }
+            (del, agg)
+        };
+        let (del, agg) = collected;
+        for (hour, skind, scope, target, name) in del {
+            let _ = tx.execute(
+                "DELETE FROM rank_hourly WHERE hour = ?1 AND skind = ?2 AND scope = ?3 AND target = ?4 AND name = ?5",
+                params![hour, skind, scope, target, name],
+            );
+        }
+        for ((hour, skind, scope, target, name), (rx, txv, lrx, ltx)) in agg {
+            let _ = tx.execute(
+                "INSERT INTO rank_hourly(hour, skind, scope, target, name, rx, tx, lan_rx, lan_tx)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(hour, skind, scope, target, name) DO UPDATE SET
+                   rx = rx + excluded.rx, tx = tx + excluded.tx,
+                   lan_rx = lan_rx + excluded.lan_rx, lan_tx = lan_tx + excluded.lan_tx",
+                params![hour, skind, scope, target, name, rx, txv, lrx, ltx],
+            );
+        }
+    }
+    let _ = tx.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('mihomo_split_backfill_v1', '1')",
+        [],
+    );
+    let _ = tx.commit();
+}
+
+/// 把数据库行映射为 KeyStat
 fn map_keystat(r: &Row, has_lan: bool) -> rusqlite::Result<KeyStat> {
     let name: String = r.get(0)?;
     let rx = r.get::<_, i64>(1)? as u64;
@@ -478,6 +681,7 @@ impl Store {
              CREATE TABLE IF NOT EXISTS remote_hourly(
                  hour INTEGER NOT NULL, name TEXT NOT NULL,
                  rx INTEGER NOT NULL DEFAULT 0, tx INTEGER NOT NULL DEFAULT 0,
+                 lan_rx INTEGER NOT NULL DEFAULT 0, lan_tx INTEGER NOT NULL DEFAULT 0,
                  PRIMARY KEY(hour, name));
              CREATE TABLE IF NOT EXISTS rank_hourly(
                  hour INTEGER NOT NULL, skind INTEGER NOT NULL, scope TEXT NOT NULL,
@@ -494,7 +698,9 @@ impl Store {
         )
         .map_err(|e| format!("初始化数据库失败：{e}"))?;
         ensure_lan_columns(&conn);
+        backfill_remote_lan(&conn);
         backfill_legacy_lan(&mut conn);
+        backfill_mihomo_split(&mut conn);
         Ok(Store { conn })
     }
 
@@ -506,7 +712,7 @@ impl Store {
         iface: &HashMap<String, Split>,
         proc: &HashMap<String, Split>,
         ssid: &HashMap<String, Split>,
-        remote: &HashMap<IpAddr, Pair>,
+        remote: &HashMap<IpAddr, Split>,
         rank: &HashMap<RankKey, Split>,
     ) -> Result<(), String> {
         let tx = self.conn.transaction().map_err(|e| e.to_string())?;
@@ -529,7 +735,7 @@ impl Store {
             }
         }
         for (ip, v) in remote {
-            if v.rx > 0 || v.tx > 0 {
+            if !v.is_zero() {
                 upsert_remote(&tx, hour, &ip.to_string(), v).map_err(|e| e.to_string())?;
             }
         }
@@ -692,7 +898,7 @@ impl Store {
             "iface" => ("iface_hourly", true),
             "proc" => ("proc_hourly", true),
             "ssid" => ("ssid_hourly", true),
-            "remote" => ("remote_hourly", false),
+            "remote" => ("remote_hourly", true),
             _ => return Vec::new(),
         };
         let lan_cols = if has_lan {
@@ -800,6 +1006,40 @@ impl Store {
         out.ssid = self.breakdown_range("ssid", start_hour, Some(end_hour));
         out.proc = self.breakdown_range("proc", start_hour, Some(end_hour));
         out.remote = self.breakdown_range("remote", start_hour, Some(end_hour));
+        out
+    }
+
+    /// 某个进程在 [start_hour, end_hour] 内访问不同远程 IP 的流量排行
+    pub fn proc_remotes(&self, process: &str, start_hour: i64, end_hour: i64) -> Vec<KeyStat> {
+        let mut out = Vec::new();
+        if process.trim().is_empty() || end_hour < start_hour || end_hour - start_hour > 4000 * 3600 {
+            return out;
+        }
+        if let Ok(mut st) = self.conn.prepare(
+            "SELECT name, COALESCE(SUM(rx), 0) AS rx, COALESCE(SUM(tx), 0) AS tx,
+                    COALESCE(SUM(lan_rx), 0) AS lan_rx, COALESCE(SUM(lan_tx), 0) AS lan_tx
+             FROM rank_hourly
+             WHERE skind = 3 AND scope = ?1 AND target = 1 AND hour >= ?2 AND hour <= ?3
+             GROUP BY name ORDER BY (SUM(rx) + SUM(tx)) DESC LIMIT 300",
+        ) {
+            if let Ok(rows) = st.query_map(params![process, start_hour, end_hour], |r| {
+                Ok(KeyStat {
+                    name: r.get::<_, String>(0)?,
+                    rx: r.get::<_, i64>(1)? as u64,
+                    tx: r.get::<_, i64>(2)? as u64,
+                    lan_rx: r.get::<_, i64>(3)? as u64,
+                    lan_tx: r.get::<_, i64>(4)? as u64,
+                })
+            }) {
+                for row in rows.flatten() {
+                    out.push(KeyStat {
+                        lan_rx: row.lan_rx.min(row.rx),
+                        lan_tx: row.lan_tx.min(row.tx),
+                        ..row
+                    });
+                }
+            }
+        }
         out
     }
 

@@ -1,3 +1,4 @@
+use crate::clash;
 use crate::config::{self, Settings};
 use crate::etw::{self, EtwSession, FlowKey};
 use crate::geo::{self, GeoBrief, GeoStore};
@@ -142,7 +143,7 @@ struct Pending {
     iface: HashMap<String, Split>,
     proc: HashMap<String, Split>,
     ssid: HashMap<String, Split>,
-    remote: HashMap<IpAddr, Pair>,
+    remote: HashMap<IpAddr, Split>,
     rank: HashMap<RankKey, Split>,
 }
 
@@ -163,6 +164,8 @@ pub struct Live {
     pending: Pending,
     pub live_flows: HashMap<FlowKey, LiveFlow>,
     pub min_buckets: VecDeque<RankBucket>,
+    /// 插件拆分后的 mihomo-* 累计流量（启动以来）
+    mihomo_cum: HashMap<String, Split>,
     tick_count: u64,
     etw: Option<EtwSession>,
     etw_error: Option<String>,
@@ -194,13 +197,21 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(settings: Settings) -> AppState {
+        // 可选插件：只有启用了 Clash / Mihomo 目标归因插件时才启动控制 API 轮询线程
+        if settings.has_plugin(clash::PLUGIN_ID) {
+            clash::start_poller();
+        }
         // 先按当前网卡设置 IPv6 /64 前缀，供 Store::open 回填旧数据时判断同网段 IPv6 邻居
         {
             let raws = unsafe { net::list_ifaces_raw() };
             let mut prefixes: Vec<u64> = Vec::new();
+            let mut local_ips: Vec<IpAddr> = Vec::new();
             for r in &raws {
                 for ip in &r.ips {
                     if let Ok(addr) = ip.parse::<IpAddr>() {
+                        if !local_ips.contains(&addr) {
+                            local_ips.push(addr);
+                        }
                         if let IpAddr::V6(v) = addr {
                             if !geo::is_private(&addr) && v.segments()[0] != 0 {
                                 let pfx = geo::v6_prefix64(&v);
@@ -213,7 +224,9 @@ impl AppState {
                 }
             }
             geo::set_lan_v6_prefixes(prefixes);
+            etw::set_local_ips(local_ips);
         }
+        geo::set_lan_rules(&settings.lan_rules);
         let db_path = data_dir().join("traffic.db");
         let store = Store::open(&db_path).unwrap_or_else(|e| {
             eprintln!("NetPulse: {e}，改用内存数据库");
@@ -231,6 +244,7 @@ impl AppState {
             pending: Pending::default(),
             live_flows: HashMap::new(),
             min_buckets: VecDeque::new(),
+            mihomo_cum: HashMap::new(),
             tick_count: 0,
             etw: None,
             etw_error: None,
@@ -271,12 +285,6 @@ fn chrono_now_date() -> String {
     chrono::Local::now().format("%Y-%m-%d").to_string()
 }
 
-fn bump_pair<K: std::hash::Hash + Eq>(map: &mut HashMap<K, Pair>, k: K, rx: u64, tx: u64) {
-    let e = map.entry(k).or_default();
-    e.rx = e.rx.saturating_add(rx);
-    e.tx = e.tx.saturating_add(tx);
-}
-
 fn bump_split<K: std::hash::Hash + Eq>(map: &mut HashMap<K, Split>, k: K, lan: bool, rx: u64, tx: u64) {
     let e = map.entry(k).or_default();
     e.add_side(lan, rx, tx);
@@ -306,6 +314,99 @@ fn bump_rank(
 
 fn add_rank_split(map: &mut HashMap<RankKey, Split>, skind: u8, scope: &str, target: u8, name: &str, s: &Split) {
     map.entry(rank_key(skind, scope, target, name)).or_default().add(s);
+}
+
+fn add_pair(map: &mut HashMap<String, Pair>, k: &str, rx: u64, tx: u64) {
+    let e = map.entry(k.to_string()).or_default();
+    e.rx = e.rx.saturating_add(rx);
+    e.tx = e.tx.saturating_add(tx);
+}
+
+/// 按 num / den 比例向下取整缩放（用 u128 防溢出）
+fn scale_floor(v: u64, num: u64, den: u64) -> u64 {
+    if den == 0 || num == 0 || v == 0 {
+        return 0;
+    }
+    ((v as u128 * num as u128) / den as u128) as u64
+}
+
+/// 把一条拆分进程记录计入 总 / 进程 / 排行 / 分钟桶
+fn add_split_global(
+    p: &mut Pending,
+    mb: &mut RankBucket,
+    label: &str,
+    sp: &Split,
+) {
+    add_split(&mut p.proc, label.to_string(), sp);
+    add_rank_split(&mut p.rank, 0, "", 0, label, sp);
+    add_rank_split(&mut mb.kv, 0, "", 0, label, sp);
+}
+
+/// mihomo 拆分标签：除全局进程排行外，同时记到当前网卡 / Wi-Fi 维度
+fn add_mihomo_dims(
+    p: &mut Pending,
+    mb: &mut RankBucket,
+    label: &str,
+    sp: &Split,
+    ifname: &str,
+    ss: Option<&str>,
+) {
+    add_split_global(p, mb, label, sp);
+    add_rank_split(&mut p.rank, 1, ifname, 0, label, sp);
+    add_rank_split(&mut mb.kv, 1, ifname, 0, label, sp);
+    if let Some(s) = ss {
+        add_rank_split(&mut p.rank, 2, s, 0, label, sp);
+        add_rank_split(&mut mb.kv, 2, s, 0, label, sp);
+    }
+}
+
+/// 把 mihomo 的外网拆分结果按 ETW 外网在各网卡 / Wi-Fi 上的占比分摊到 skind=1/2，
+/// 保证网卡 / Wi-Fi 筛选时进程排行口径一致。
+fn distribute_mihomo_wan(
+    p: &mut Pending,
+    mb: &mut RankBucket,
+    mihomo_tick: &mut HashMap<String, Split>,
+    label: &str,
+    pair: Pair,
+    wan_iface: &HashMap<String, Pair>,
+    wan_ssid: &HashMap<String, Pair>,
+    etw_wan: Pair,
+) {
+    if pair.rx == 0 && pair.tx == 0 {
+        return;
+    }
+    let sp = Split {
+        wan: pair,
+        lan: Pair::default(),
+    };
+    add_split(mihomo_tick, label.to_string(), &sp);
+    add_split_global(p, mb, label, &sp);
+    for (ifn, ipair) in wan_iface {
+        let rx = scale_floor(pair.rx, ipair.rx, etw_wan.rx);
+        let tx = scale_floor(pair.tx, ipair.tx, etw_wan.tx);
+        if rx == 0 && tx == 0 {
+            continue;
+        }
+        let isp = Split {
+            wan: Pair { rx, tx },
+            lan: Pair::default(),
+        };
+        add_rank_split(&mut p.rank, 1, ifn, 0, label, &isp);
+        add_rank_split(&mut mb.kv, 1, ifn, 0, label, &isp);
+    }
+    for (ssn, spair) in wan_ssid {
+        let rx = scale_floor(pair.rx, spair.rx, etw_wan.rx);
+        let tx = scale_floor(pair.tx, spair.tx, etw_wan.tx);
+        if rx == 0 && tx == 0 {
+            continue;
+        }
+        let isp = Split {
+            wan: Pair { rx, tx },
+            lan: Pair::default(),
+        };
+        add_rank_split(&mut p.rank, 2, ssn, 0, label, &isp);
+        add_rank_split(&mut mb.kv, 2, ssn, 0, label, &isp);
+    }
 }
 
 fn rate_of(p: &Pair, dt: f64) -> Pair {
@@ -349,6 +450,20 @@ fn flush_pending(store: &mut Store, p: &mut Pending) {
 /// 核心采样 tick：刷新网卡/Wi-Fi、读取 ETW 增量、写入聚合、生成快照并按配置节流发布
 pub fn tick(app: Option<&AppHandle>, state: &AppState) {
     let settings = state.settings.lock().unwrap().clone();
+    if settings.has_plugin(clash::PLUGIN_ID) {
+        clash::start_poller();
+    }
+    let mihomo_excluded = settings
+        .excluded_processes
+        .iter()
+        .any(|e| clash::is_mihomo_proc(e));
+    let clash_plugin = settings.has_plugin(clash::PLUGIN_ID) && !mihomo_excluded;
+    let clash_rows = if clash_plugin {
+        clash::take_pending()
+    } else {
+        clash::clear_pending();
+        Vec::new()
+    };
     let mut inner_guard = state.inner.lock().unwrap();
     let Inner {
         store,
@@ -464,6 +579,7 @@ pub fn tick(app: Option<&AppHandle>, state: &AppState) {
         (!a.up, iface_kind_rank(&a.kind), a.index).cmp(&(!b.up, iface_kind_rank(&b.kind), b.index))
     });
     geo::set_lan_v6_prefixes(v6_prefixes);
+    etw::set_local_ips(ip2iface.keys().copied().collect());
 
     // ---- ETW 增量 ----
     let delta = etw::take_delta();
@@ -603,6 +719,16 @@ pub fn tick(app: Option<&AppHandle>, state: &AppState) {
         live.min_buckets.pop_front();
     }
 
+    // mihomo 按来源拆分本 tick 的流量（内置能力，无需插件）：
+    // - 局域网入站（监听端口）的远端 IP 即来源客户端，直接归 mihomo-<客户端IP>
+    // - 外网流量用这些客户端的入站流量估算各自占比，其余归 mihomo-本机
+    // - 安装 Clash 归因插件且 API 可用时，外网来源比例改由 Clash API 精确提供
+    let mut mihomo_tick: HashMap<String, Split> = HashMap::new();
+    let mut mihomo_accounted: HashMap<u32, Split> = HashMap::new();
+    let mut mihomo_client_lan: HashMap<IpAddr, Pair> = HashMap::new();
+    let mut mihomo_wan_by_iface: HashMap<String, Pair> = HashMap::new();
+    let mut mihomo_wan_by_ssid: HashMap<String, Pair> = HashMap::new();
+
     // 写入内存聚合
     {
         let p = &mut live.pending;
@@ -645,27 +771,27 @@ pub fn tick(app: Option<&AppHandle>, state: &AppState) {
             if settings.is_excluded(&name) {
                 continue;
             }
+            // mihomo 的进程流量延后到逐流步骤按来源拆分（内置行为，不依赖插件）
+            if clash::is_mihomo_proc(&name) {
+                continue;
+            }
             add_split(&mut p.proc, name.clone(), d);
             add_rank_split(&mut p.rank, 0, "", 0, &name, d);
             add_rank_split(&mut mb.kv, 0, "", 0, &name, d);
         }
-        for (ip, d) in &delta.remote {
-            bump_pair(&mut p.remote, *ip, d.rx, d.tx);
-            let lan = geo::is_lan(ip);
-            let ip_s = ip.to_string();
-            bump_rank(&mut p.rank, 0, "", 1, &ip_s, lan, d.rx, d.tx);
-            bump_rank(&mut mb.kv, 0, "", 1, &ip_s, lan, d.rx, d.tx);
-        }
-        // 网卡 / Wi-Fi 维度：用带本端地址的逐流事件归属到「网卡 / SSID × 进程 / 远程 IP」
+        // 逐流事件：远程 IP / 网卡 / Wi-Fi 维度，以及「进程 × 远程 IP」明细
         for (key, fv) in &delta.flow {
             if fv.rx == 0 && fv.tx == 0 {
                 continue;
             }
-            let lan = geo::is_lan(&key.ip);
+            let lan = geo::is_lan_endpoint(&key.ip, Some(key.port));
+            let ip_s = key.ip.to_string();
+            bump_split(&mut p.remote, key.ip, lan, fv.rx, fv.tx);
+            bump_rank(&mut p.rank, 0, "", 1, &ip_s, lan, fv.rx, fv.tx);
+            bump_rank(&mut mb.kv, 0, "", 1, &ip_s, lan, fv.rx, fv.tx);
             let lip = fv.local_ip.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
             let ifname = ip2iface.get(&lip).map(|s| s.as_str()).unwrap_or("未知网卡");
             let ss = iface_ssid.get(ifname).map(|s| s.as_str());
-            let ip_s = key.ip.to_string();
             bump_rank(&mut p.rank, 1, ifname, 1, &ip_s, lan, fv.rx, fv.tx);
             bump_rank(&mut mb.kv, 1, ifname, 1, &ip_s, lan, fv.rx, fv.tx);
             if let Some(s) = ss {
@@ -674,15 +800,209 @@ pub fn tick(app: Option<&AppHandle>, state: &AppState) {
             }
             if let Some(name) = procutil::proc_name_opt(key.pid) {
                 if !settings.is_excluded(&name) {
+                    if clash::is_mihomo_proc(&name) {
+                        // 原始 ETW 字节（用于和 delta.proc 对账）
+                        let flow_sp = Split {
+                            lan: if lan { Pair { rx: fv.rx, tx: fv.tx } } else { Pair::default() },
+                            wan: if lan { Pair::default() } else { Pair { rx: fv.rx, tx: fv.tx } },
+                        };
+                        mihomo_accounted.entry(key.pid).or_default().add(&flow_sp);
+                        if lan {
+                            let remote_is_local = ip2iface.contains_key(&key.ip) || key.ip.is_loopback();
+                            let client_inbound = clash::is_listen_port(fv.local_port) && !remote_is_local;
+                            if client_inbound {
+                                // 局域网客户端 → mihomo 监听口：远端 IP 即来源客户端。
+                                // 从客户端视角换算收发方向：主机 tx 是客户端下载，主机 rx 是客户端上传。
+                                let label = clash::split_label(&key.ip.to_string());
+                                let cp = Pair { rx: fv.tx, tx: fv.rx };
+                                let lan_sp = Split {
+                                    lan: cp,
+                                    wan: Pair::default(),
+                                };
+                                add_mihomo_dims(p, mb, &label, &lan_sp, ifname, ss);
+                                let e = mihomo_client_lan.entry(key.ip).or_default();
+                                e.rx = e.rx.saturating_add(cp.rx);
+                                e.tx = e.tx.saturating_add(cp.tx);
+                            } else {
+                                // mihomo 本机访问局域网目标的直连流量
+                                let lan_sp = Split {
+                                    lan: Pair { rx: fv.rx, tx: fv.tx },
+                                    wan: Pair::default(),
+                                };
+                                add_mihomo_dims(p, mb, "mihomo-本机", &lan_sp, ifname, ss);
+                            }
+                        } else {
+                            // 外网侧：先记录 mihomo 各网卡 / Wi-Fi 的 ETW 字节，稍后按来源拆分
+                            add_pair(&mut mihomo_wan_by_iface, ifname, fv.rx, fv.tx);
+                            if let Some(s) = ss {
+                                add_pair(&mut mihomo_wan_by_ssid, s, fv.rx, fv.tx);
+                            }
+                        }
+                        continue;
+                    }
                     bump_rank(&mut p.rank, 1, ifname, 0, &name, lan, fv.rx, fv.tx);
                     bump_rank(&mut mb.kv, 1, ifname, 0, &name, lan, fv.rx, fv.tx);
                     if let Some(s) = ss {
                         bump_rank(&mut p.rank, 2, s, 0, &name, lan, fv.rx, fv.tx);
                         bump_rank(&mut mb.kv, 2, s, 0, &name, lan, fv.rx, fv.tx);
                     }
+                    bump_rank(&mut p.rank, 3, &name, 1, &ip_s, lan, fv.rx, fv.tx);
+                    bump_rank(&mut mb.kv, 3, &name, 1, &ip_s, lan, fv.rx, fv.tx);
                 }
             }
         }
+        // ETW 里没有逐流明细的 mihomo 残余（如广播 / 不可追踪远端）归入本机
+        for (pid, d) in &delta.proc {
+            let Some(name) = procutil::proc_name_opt(*pid) else {
+                continue;
+            };
+            if settings.is_excluded(&name) || !clash::is_mihomo_proc(&name) {
+                continue;
+            }
+            let acc = mihomo_accounted.get(pid).copied().unwrap_or_default();
+            let res = Split {
+                lan: Pair {
+                    rx: d.lan.rx.saturating_sub(acc.lan.rx),
+                    tx: d.lan.tx.saturating_sub(acc.lan.tx),
+                },
+                wan: Pair {
+                    rx: d.wan.rx.saturating_sub(acc.wan.rx),
+                    tx: d.wan.tx.saturating_sub(acc.wan.tx),
+                },
+            };
+            if !res.is_zero() {
+                add_split(&mut mihomo_tick, "mihomo-本机".to_string(), &res);
+                add_split_global(p, mb, "mihomo-本机", &res);
+            }
+        }
+
+        let mut etw_wan = Pair::default();
+        for pair in mihomo_wan_by_iface.values() {
+            etw_wan.add(pair);
+        }
+        if etw_wan.total() > 0 {
+            let mut used_api = false;
+            if clash_plugin && !clash_rows.is_empty() {
+                // 可选插件：Clash API 差分按来源归并（局域网目标连接已由 ETW 局域网侧统计，避免重复）
+                let mut api_src: HashMap<String, Pair> = HashMap::new();
+                let mut api_src_target: HashMap<(String, String), Pair> = HashMap::new();
+                let mut api_total = Pair::default();
+                for row in &clash_rows {
+                    if row.lan {
+                        continue;
+                    }
+                    let src = clash::source_label(&row.source, |ip| ip2iface.contains_key(ip));
+                    let label = clash::split_label(&src);
+                    let e = api_src.entry(label.clone()).or_default();
+                    e.rx = e.rx.saturating_add(row.rx);
+                    e.tx = e.tx.saturating_add(row.tx);
+                    let e = api_src_target
+                        .entry((label, row.target.clone()))
+                        .or_default();
+                    e.rx = e.rx.saturating_add(row.rx);
+                    e.tx = e.tx.saturating_add(row.tx);
+                    api_total.rx = api_total.rx.saturating_add(row.rx);
+                    api_total.tx = api_total.tx.saturating_add(row.tx);
+                }
+                if api_total.total() > 0 {
+                    used_api = true;
+                    // 以 ETW 外网字节数为准，按 Clash API 的来源比例拆分；差额归本机，保持进程合计与全局一致
+                    let mut assigned: HashMap<String, Pair> = HashMap::new();
+                    let mut sum_rx = 0u64;
+                    let mut sum_tx = 0u64;
+                    for (label, pair) in &api_src {
+                        let rx = scale_floor(pair.rx, etw_wan.rx, api_total.rx);
+                        let tx = scale_floor(pair.tx, etw_wan.tx, api_total.tx);
+                        sum_rx = sum_rx.saturating_add(rx);
+                        sum_tx = sum_tx.saturating_add(tx);
+                        assigned.insert(label.clone(), Pair { rx, tx });
+                    }
+                    let rem_rx = etw_wan.rx.saturating_sub(sum_rx);
+                    let rem_tx = etw_wan.tx.saturating_sub(sum_tx);
+                    if rem_rx > 0 || rem_tx > 0 {
+                        let e = assigned.entry("mihomo-本机".to_string()).or_default();
+                        e.rx = e.rx.saturating_add(rem_rx);
+                        e.tx = e.tx.saturating_add(rem_tx);
+                    }
+                    for (label, pair) in &assigned {
+                        distribute_mihomo_wan(
+                            p,
+                            mb,
+                            &mut mihomo_tick,
+                            label,
+                            *pair,
+                            &mihomo_wan_by_iface,
+                            &mihomo_wan_by_ssid,
+                            etw_wan,
+                        );
+                    }
+                    // 「按进程 → 远程 IP / 域名」：使用 Clash API 的真实目标；同样缩放到 ETW 字节口径
+                    for ((label, target), pair) in &api_src_target {
+                        let rx = scale_floor(pair.rx, etw_wan.rx, api_total.rx);
+                        let tx = scale_floor(pair.tx, etw_wan.tx, api_total.tx);
+                        if rx == 0 && tx == 0 {
+                            continue;
+                        }
+                        bump_rank(&mut p.rank, 3, label, 1, target, false, rx, tx);
+                        bump_rank(&mut mb.kv, 3, label, 1, target, false, rx, tx);
+                    }
+                }
+            }
+            if !used_api {
+                // 内置路径（未安装插件或 Clash API 暂不可用）：用局域网客户端的入站流量估算其外网占比，
+                // 剩余外网流量归 mihomo-本机。无需 Clash 控制 API，仅按来源 IP 拆分。
+                let mut sum_client_rx = 0u64;
+                let mut sum_client_tx = 0u64;
+                for cp in mihomo_client_lan.values() {
+                    sum_client_rx = sum_client_rx.saturating_add(cp.rx);
+                    sum_client_tx = sum_client_tx.saturating_add(cp.tx);
+                }
+                let mut assigned: HashMap<String, Pair> = HashMap::new();
+                let mut sum_rx = 0u64;
+                let mut sum_tx = 0u64;
+                for (ip, cp) in &mihomo_client_lan {
+                    let rx = if sum_client_rx == 0 || sum_client_rx <= etw_wan.rx {
+                        cp.rx
+                    } else {
+                        scale_floor(cp.rx, etw_wan.rx, sum_client_rx)
+                    };
+                    let tx = if sum_client_tx == 0 || sum_client_tx <= etw_wan.tx {
+                        cp.tx
+                    } else {
+                        scale_floor(cp.tx, etw_wan.tx, sum_client_tx)
+                    };
+                    if rx == 0 && tx == 0 {
+                        continue;
+                    }
+                    sum_rx = sum_rx.saturating_add(rx);
+                    sum_tx = sum_tx.saturating_add(tx);
+                    let label = clash::split_label(&ip.to_string());
+                    let e = assigned.entry(label).or_default();
+                    e.rx = e.rx.saturating_add(rx);
+                    e.tx = e.tx.saturating_add(tx);
+                }
+                let rem_rx = etw_wan.rx.saturating_sub(sum_rx);
+                let rem_tx = etw_wan.tx.saturating_sub(sum_tx);
+                if rem_rx > 0 || rem_tx > 0 {
+                    let e = assigned.entry("mihomo-本机".to_string()).or_default();
+                    e.rx = e.rx.saturating_add(rem_rx);
+                    e.tx = e.tx.saturating_add(rem_tx);
+                }
+                for (label, pair) in &assigned {
+                    distribute_mihomo_wan(
+                        p,
+                        mb,
+                        &mut mihomo_tick,
+                        label,
+                        *pair,
+                        &mihomo_wan_by_iface,
+                        &mihomo_wan_by_ssid,
+                        etw_wan,
+                    );
+                }
+            }
+        }
+
         p.ticks += 1;
         if p.ticks >= 5 {
             flush_pending(store, p);
@@ -690,15 +1010,22 @@ pub fn tick(app: Option<&AppHandle>, state: &AppState) {
     }
 
     // 进程列表
+    // mihomo 按来源拆分后的累计流量（内置能力，不依赖插件）
+    for (label, sp) in &mihomo_tick {
+        live.mihomo_cum.entry(label.clone()).or_default().add(sp);
+    }
     let mut proc_views: Vec<ProcView> = Vec::new();
     if etw_active {
         let cum_proc = etw::cum_proc_snapshot();
-        proc_views.reserve(cum_proc.len());
+        proc_views.reserve(cum_proc.len() + live.mihomo_cum.len());
         for (pid, cum) in &cum_proc {
             let Some(name) = procutil::proc_name_opt(*pid) else {
                 continue;
             };
             if settings.is_excluded(&name) {
+                continue;
+            }
+            if clash::is_mihomo_proc(&name) {
                 continue;
             }
             let d = delta.proc.get(pid).copied().unwrap_or_default();
@@ -707,6 +1034,17 @@ pub fn tick(app: Option<&AppHandle>, state: &AppState) {
                 name,
                 rate: rate_split(&d, dt),
                 total: *cum,
+            });
+        }
+        let mihomo_labels: Vec<String> = live.mihomo_cum.keys().cloned().collect();
+        for label in mihomo_labels {
+            let rate_sp = mihomo_tick.get(&label).copied().unwrap_or_default();
+            let total = live.mihomo_cum.get(&label).copied().unwrap_or_default();
+            proc_views.push(ProcView {
+                pid: 0,
+                name: label,
+                rate: rate_split(&rate_sp, dt),
+                total,
             });
         }
         proc_views.sort_by(|a, b| {
@@ -757,7 +1095,7 @@ pub fn tick(app: Option<&AppHandle>, state: &AppState) {
                 tx_rate: (d.tx as f64 / dt).round() as u64,
                 rx_total: c.rx,
                 tx_total: c.tx,
-                lan: geo::is_lan(&ip),
+                lan: geo::is_lan_endpoint(&ip, None),
                 geo: geo_out,
                 host,
             });

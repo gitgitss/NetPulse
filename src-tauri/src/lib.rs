@@ -1,4 +1,5 @@
 mod commands;
+mod clash;
 mod config;
 mod conns;
 mod engine;
@@ -8,6 +9,7 @@ mod net;
 mod procutil;
 mod store;
 mod util;
+mod webcfg;
 
 use engine::AppState;
 use tauri::menu::{Menu, MenuItem};
@@ -57,11 +59,15 @@ pub fn run() {
             commands::update_settings,
             commands::set_autostart,
             commands::is_autostart_enabled,
+            commands::get_web_console_status,
+            commands::web_console_firewall,
             commands::get_connections,
             commands::get_rank,
             commands::get_history,
             commands::get_breakdown,
             commands::get_period,
+            commands::get_proc_remotes,
+            commands::get_clash_status,
             commands::export_csv,
             commands::geoip_status,
             commands::download_geoip,
@@ -74,7 +80,10 @@ pub fn run() {
 
             // 状态初始化放在 setup 里：单实例插件已先完成检查，第二个实例不会启动 ETW 会话
             let settings = config::load_settings();
-            app.manage(AppState::new(settings));
+            app.manage(AppState::new(settings.clone()));
+            // 网页配置端口：随主进程后台运行，供浏览器直接查看状态和修改设置
+            webcfg::init(handle.clone());
+            webcfg::apply(&settings);
 
             // 托盘：菜单「打开主窗口 / 退出」，左键单击显示主窗口
             let open_item = MenuItem::with_id(app, "open", "打开主窗口", true, None::<&str>)?;

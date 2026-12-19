@@ -1,3 +1,4 @@
+use crate::clash;
 use crate::config::{self, Settings};
 use crate::conns;
 use crate::engine::{AppState, ConnView, GeoStatus, Inner, MetaInfo, Snapshot};
@@ -72,20 +73,94 @@ pub fn get_settings(state: State<AppState>) -> Settings {
 }
 
 #[tauri::command]
-pub fn update_settings(state: State<AppState>, mut settings: Settings) -> Result<Settings, String> {
+pub fn update_settings(state: State<AppState>, settings: Settings) -> Result<Settings, String> {
+    apply_settings(&state, settings)
+}
+
+/// 桌面端设置页与网页配置端口共用的设置应用逻辑
+pub fn apply_settings(state: &AppState, mut settings: Settings) -> Result<Settings, String> {
     settings.sanitize();
     config::save_settings(&settings)?;
+    geo::set_lan_rules(&settings.lan_rules);
     *state.settings.lock().unwrap() = settings.clone();
+    crate::webcfg::apply(&settings);
+    crate::webcfg::notify_settings_changed(&settings);
     Ok(settings)
 }
 
 #[tauri::command]
 pub fn set_autostart(state: State<AppState>, enable: bool) -> Result<Settings, String> {
+    apply_autostart(&state, enable)
+}
+
+/// 桌面端设置页与网页配置端口共用：通过计划任务开关开机自启
+pub fn apply_autostart(state: &AppState, enable: bool) -> Result<Settings, String> {
     config::set_autostart(enable)?;
-    let mut s = state.settings.lock().unwrap();
-    s.autostart = config::autostart_enabled();
-    let _ = config::save_settings(&s);
-    Ok(s.clone())
+    let saved = {
+        let mut s = state.settings.lock().unwrap();
+        s.autostart = config::autostart_enabled();
+        let _ = config::save_settings(&s);
+        s.clone()
+    };
+    crate::webcfg::notify_settings_changed(&saved);
+    Ok(saved)
+}
+
+/// 网页配置服务当前运行状态与可访问地址
+#[tauri::command]
+pub fn get_web_console_status(state: State<AppState>) -> crate::webcfg::WebConsoleStatus {
+    let settings = state.settings.lock().unwrap().clone();
+    crate::webcfg::status(&settings)
+}
+
+/// 网页配置服务：为当前监听端口添加 Windows 防火墙入站放行规则（需要管理员）
+#[tauri::command]
+pub fn web_console_firewall(state: State<AppState>) -> Result<String, String> {
+    let port = state.settings.lock().unwrap().web_console_port;
+    firewall_allow_web_port(port)
+}
+
+pub fn firewall_allow_web_port(port: u16) -> Result<String, String> {
+    if !util::is_admin() {
+        return Err("需要管理员权限才能添加防火墙规则".into());
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    // 先删除同名旧规则，避免重复添加或端口变更后残留
+    let _ = std::process::Command::new("netsh")
+        .args([
+            "advfirewall",
+            "firewall",
+            "delete",
+            "rule",
+            "name=NetPulse Web Config",
+        ])
+        .output();
+    let program = format!("program={}", exe.display());
+    let localport = format!("localport={port}");
+    let out = std::process::Command::new("netsh")
+        .args([
+            "advfirewall",
+            "firewall",
+            "add",
+            "rule",
+            "name=NetPulse Web Config",
+            "dir=in",
+            "action=allow",
+            &program,
+            "protocol=TCP",
+            &localport,
+            "profile=any",
+            "enable=yes",
+        ])
+        .output()
+        .map_err(|e| format!("无法运行 netsh：{e}"))?;
+    if out.status.success() {
+        Ok(format!("已添加 Windows 防火墙入站规则：NetPulse Web Config · TCP {port}"))
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Err(format!("添加防火墙规则失败：{} {}", err, stdout).trim().to_string())
+    }
 }
 
 #[tauri::command]
@@ -97,6 +172,10 @@ pub fn is_autostart_enabled() -> bool {
 
 #[tauri::command]
 pub fn get_connections(state: State<AppState>) -> Vec<ConnView> {
+    list_connections(&state)
+}
+
+pub fn list_connections(state: &AppState) -> Vec<ConnView> {
     let settings = state.settings.lock().unwrap().clone();
     let mut inner = state.inner.lock().unwrap();
     let rows = conns::list_connections();
@@ -178,7 +257,9 @@ pub fn get_connections(state: State<AppState>) -> Vec<ConnView> {
         // 归属地/域名：优先用 ETW 流对应的远端 IP；受限模式没有 ETW，回落到连接表里的远端地址
         let eff_ip = join_ip.or(remote_ip);
         let (geo_b, host) = describe_remote(&mut inner, &settings, eff_ip);
-        let lan = eff_ip.map(|ip| geo::is_lan(&ip)).unwrap_or(false);
+        let lan = eff_ip
+            .map(|ip| geo::is_lan_endpoint(&ip, Some(remote_port)))
+            .unwrap_or(false);
         out.push(ConnView {
             proto: r.proto.to_string(),
             family: r.family,
@@ -188,7 +269,7 @@ pub fn get_connections(state: State<AppState>) -> Vec<ConnView> {
             remote_port,
             state: r.state.clone(),
             pid: r.pid,
-            process: procutil::proc_name(r.pid),
+            process: clash_conn_process(&procutil::proc_name(r.pid), r.local_port, eff_ip, &settings),
             rx,
             tx,
             rx_rate,
@@ -219,7 +300,7 @@ pub fn get_connections(state: State<AppState>) -> Vec<ConnView> {
             remote_port: k.port,
             state: "近期".into(),
             pid: k.pid,
-            process: procutil::proc_name(k.pid),
+            process: clash_conn_process(&procutil::proc_name(k.pid), f.local_port, Some(k.ip), &settings),
             rx: f.rx,
             tx: f.tx,
             rx_rate: f.rx_rate,
@@ -227,12 +308,36 @@ pub fn get_connections(state: State<AppState>) -> Vec<ConnView> {
             last_seen: f.last_seen,
             host,
             geo: geo_b,
-            lan: geo::is_lan(&k.ip),
+            lan: geo::is_lan_endpoint(&k.ip, Some(k.port)),
             recent: true,
         });
     }
 
     out
+}
+
+fn clash_conn_process(raw: &str, local_port: u16, remote_ip: Option<IpAddr>, settings: &Settings) -> String {
+    if !clash::is_mihomo_proc(raw) {
+        return raw.to_string();
+    }
+    // 内置按来源拆分：访问 mihomo 监听口的局域网远端 IP 即客户端来源，不需要 Clash 插件
+    if clash::is_listen_port(local_port) {
+        if let Some(ip) = remote_ip {
+            if !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast() {
+                return clash::split_label(&ip.to_string());
+            }
+        }
+    }
+    // 可选插件：借助 Clash 控制 API 的来源映射，把 mihomo 出站连接也尽量归到对应客户端
+    if settings.has_plugin(clash::PLUGIN_ID) {
+        if let Some(ip) = remote_ip {
+            if let Some(src) = clash::guess_source_for_remote(&ip.to_string()) {
+                let label = clash::source_label(&src, |_| false);
+                return clash::split_label(&label);
+            }
+        }
+    }
+    "mihomo-本机".to_string()
 }
 
 fn describe_remote(
@@ -278,6 +383,17 @@ pub struct RankRow {
 #[tauri::command]
 pub fn get_rank(
     state: State<AppState>,
+    kind: String,
+    range: String,
+    iface: String,
+    ssid: String,
+    net: String,
+) -> Vec<RankRow> {
+    rank_rows(&state, kind, range, iface, ssid, net)
+}
+
+pub fn rank_rows(
+    state: &AppState,
     kind: String,
     range: String,
     iface: String,
@@ -406,23 +522,61 @@ pub fn get_rank(
 
 #[tauri::command]
 pub fn get_history(state: State<AppState>, days: u32) -> HistoryData {
+    history_data(&state, days)
+}
+
+pub fn history_data(state: &AppState, days: u32) -> HistoryData {
     state.inner.lock().unwrap().store.history(days)
 }
 
 #[tauri::command]
 pub fn get_breakdown(state: State<AppState>, kind: String, days: u32) -> Vec<KeyStat> {
-    state.inner.lock().unwrap().store.breakdown(&kind, days)
+    breakdown_rows(&state, &kind, days)
+}
+
+pub fn breakdown_rows(state: &AppState, kind: &str, days: u32) -> Vec<KeyStat> {
+    state.inner.lock().unwrap().store.breakdown(kind, days)
 }
 
 /// 指定整点小时桶范围 [start_hour, end_hour]（含两端）的流量明细（历史页时段下钻）
 #[tauri::command]
 pub fn get_period(state: State<AppState>, start_hour: i64, end_hour: i64) -> PeriodData {
+    period_data(&state, start_hour, end_hour)
+}
+
+pub fn period_data(state: &AppState, start_hour: i64, end_hour: i64) -> PeriodData {
+    state.inner.lock().unwrap().store.period(start_hour, end_hour)
+}
+
+/// 某个进程在指定时段内访问不同远程 IP 的流量排行
+#[tauri::command]
+pub fn get_proc_remotes(
+    state: State<AppState>,
+    process: String,
+    start_hour: i64,
+    end_hour: i64,
+) -> Vec<KeyStat> {
+    proc_remotes_rows(&state, &process, start_hour, end_hour)
+}
+
+pub fn proc_remotes_rows(
+    state: &AppState,
+    process: &str,
+    start_hour: i64,
+    end_hour: i64,
+) -> Vec<KeyStat> {
     state
         .inner
         .lock()
         .unwrap()
         .store
-        .period(start_hour, end_hour)
+        .proc_remotes(process, start_hour, end_hour)
+}
+
+/// 插件状态：Clash / Mihomo 控制 API 是否已连接
+#[tauri::command]
+pub fn get_clash_status() -> clash::ClashStatus {
+    clash::status()
 }
 
 fn csv_escape(s: &str) -> String {
@@ -504,15 +658,10 @@ fn build_csv(inner: &mut Inner, kind: &str, days: u32) -> Result<(String, Vec<Ve
     }
 }
 
-#[tauri::command]
-pub async fn export_csv(
-    state: State<'_, AppState>,
-    kind: String,
-    days: u32,
-) -> Result<Option<String>, String> {
+pub fn export_csv_content(state: &AppState, kind: &str, days: u32) -> Result<(String, String), String> {
     let (header, rows) = {
         let mut inner = state.inner.lock().unwrap();
-        build_csv(&mut inner, &kind, days)?
+        build_csv(&mut inner, kind, days)?
     };
     let file_name = format!(
         "netpulse-{}-{}-{}d.csv",
@@ -520,18 +669,6 @@ pub async fn export_csv(
         chrono::Local::now().format("%Y%m%d-%H%M"),
         days
     );
-    let picked = tauri::async_runtime::spawn_blocking(move || {
-        rfd::FileDialog::new()
-            .set_title("导出 CSV")
-            .add_filter("CSV 文件", &["csv"])
-            .set_file_name(&file_name)
-            .save_file()
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-    let Some(path) = picked else {
-        return Ok(None);
-    };
     let mut text = String::from("\u{feff}");
     text.push_str(&header);
     text.push_str("\r\n");
@@ -544,6 +681,28 @@ pub async fn export_csv(
         );
         text.push_str("\r\n");
     }
+    Ok((file_name, text))
+}
+
+#[tauri::command]
+pub async fn export_csv(
+    state: State<'_, AppState>,
+    kind: String,
+    days: u32,
+) -> Result<Option<String>, String> {
+    let (file_name, text) = export_csv_content(&state, &kind, days)?;
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .set_title("导出 CSV")
+            .add_filter("CSV 文件", &["csv"])
+            .set_file_name(&file_name)
+            .save_file()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(path) = picked else {
+        return Ok(None);
+    };
     std::fs::write(&path, text).map_err(|e| format!("写入文件失败：{e}"))?;
     Ok(Some(path.display().to_string()))
 }
@@ -561,7 +720,17 @@ fn geo_status_of(inner: &Inner) -> GeoStatus {
 
 #[tauri::command]
 pub fn geoip_status(state: State<AppState>) -> GeoStatus {
+    geoip_status_state(&state)
+}
+
+pub fn geoip_status_state(state: &AppState) -> GeoStatus {
     geo_status_of(&state.inner.lock().unwrap())
+}
+
+pub fn geoip_reload_state(state: &AppState) -> GeoStatus {
+    let mut inner = state.inner.lock().unwrap();
+    inner.geo.reload();
+    geo_status_of(&inner)
 }
 
 #[tauri::command]
@@ -591,6 +760,13 @@ pub fn elevate(app: AppHandle) -> Result<(), String> {
     } else {
         Err("已取消提权，或以管理员身份启动失败".into())
     }
+}
+
+pub fn kill_process_now(pid: u32) -> Result<(), String> {
+    if !procutil::can_kill(pid) {
+        return Err("不能结束系统进程或 NetPulse 自身".into());
+    }
+    procutil::kill_pid(pid)
 }
 
 #[tauri::command]
