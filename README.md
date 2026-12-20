@@ -1,5 +1,7 @@
 # NetPulse
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 Windows 本地网络监视器：看不同网卡的当前 Wi-Fi 连接、实时网速、进程级流量、连接明细与远程 IP、历史流量统计。
 Tauri 2（Rust 采集核心 + WebView2 前端）+ 原生托盘/窗口，单实例运行，数据全部留在本机。
 
@@ -167,4 +169,4 @@ src-tauri/
 
 ## 许可证
 
-本项目采用 [MIT License](LICENSE) 开源。
+本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)：除 Anthropic, PBC 及其关联方/代表/爬虫与模型等排除方外，其他人可按 MIT 风格条款自由使用、修改与分发；排除方不获得任何权利。该许可证属于 source-available，并非 OSI 认可的开源许可证。
