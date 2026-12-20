@@ -33,6 +33,7 @@ Tauri 2（Rust 采集核心 + WebView2 前端）+ 原生托盘/窗口，单实�
   - 局域网规则（IP、IP:端口、`*:端口` 或单独端口，命中的远端端点计入局域网）
   - 网页配置端口：在后台开启 HTTP 端口，浏览器打开与桌面端完全一致的界面与功能（总览 / 连接 / 历史 / 设置）；可配置监听端口（默认 17890）、仅本机或局域网访问、访问密钥（`?key=` 或请求头 `X-NetPulse-Key`）、一键放行 Windows 防火墙
   - 插件：可选安装 Mihomo / Clash 目标归因插件（通过 Clash 控制 API 读取 `/connections` 的 sourceIP 与目标元数据）；仅区分来源 IP 的 `mihomo-本机` / `mihomo-局域网IP` 拆分已内置，无需插件
+  - 软件更新：应用内检查 GitHub 最新 Release、显示更新说明与下载进度；更新包优先经 GitHub 加速源（内置 gh-proxy.org / ghfile.geekertao.top / gh-proxy.com，可自定义加速前缀，失败按顺序回退，最后 GitHub 直连）下载，校验大小、MZ 文件头与 SHA-256 后，安装版静默运行 NSIS 安装包、便携版直接替换 exe 并自动重启
   - 权限状态、ETW 状态、一键提权重启
 - **系统集成**
   - 首次启动引导 UAC 提权；拒绝时降级为「受限模式」：仍显示网卡级速率、「今日 / 本次运行 / 历史」总量与按网卡 / 按 Wi-Fi 小时聚合，连接页可查看系统连接表与 IP 归属地（进程名走 Toolhelp 快照兜底），连接表的速率列留空
@@ -124,7 +125,7 @@ npx tauri build
 | 文件 | 说明 |
 | --- | --- |
 | `release\NetPulse.exe` | 免安装单文件（已内嵌前端，约 12 MB）；非管理员启动时会请求 UAC，拒绝则进入受限模式 |
-| `release\NetPulse_0.2.1_x64-setup.exe` | NSIS 安装包（约 3 MB，按用户安装；依赖系统 WebView2，Win11 自带） |
+| `release\NetPulse_0.2.2_x64-setup.exe` | NSIS 安装包（约 3 MB，按用户安装；依赖系统 WebView2，Win11 自带） |
 
 无 GUI 自检（需要管理员权限才有 ETW 数据，stdout 重定向到文件查看）：
 

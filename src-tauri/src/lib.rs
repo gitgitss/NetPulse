@@ -8,6 +8,7 @@ mod geo;
 mod net;
 mod procutil;
 mod store;
+mod update;
 mod util;
 mod webcfg;
 
@@ -74,6 +75,10 @@ pub fn run() {
             commands::open_data_dir,
             commands::elevate,
             commands::kill_process,
+            commands::update_status,
+            commands::update_check,
+            commands::update_download,
+            commands::update_install,
         ])
         .setup(|app| {
             let handle = app.handle().clone();

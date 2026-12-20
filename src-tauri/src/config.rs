@@ -37,6 +37,8 @@ pub struct Settings {
     pub web_console_lan: bool,
     /// 网页配置服务访问密钥；留空则不校验
     pub web_console_token: String,
+    /// 更新下载加速地址（可选，多个用逗号分隔；留空自动使用内置 GitHub 加速源并按顺序回退）
+    pub update_accelerator: String,
 }
 
 impl Default for Settings {
@@ -58,6 +60,7 @@ impl Default for Settings {
             web_console_port: 17890,
             web_console_lan: true,
             web_console_token: String::new(),
+            update_accelerator: String::new(),
         }
     }
 }
@@ -105,6 +108,10 @@ impl Settings {
         self.web_console_token = self.web_console_token.trim().to_string();
         if self.web_console_token.chars().count() > 128 {
             self.web_console_token = self.web_console_token.chars().take(128).collect();
+        }
+        self.update_accelerator = self.update_accelerator.trim().to_string();
+        if self.update_accelerator.chars().count() > 300 {
+            self.update_accelerator = self.update_accelerator.chars().take(300).collect();
         }
     }
 

@@ -128,6 +128,27 @@ export interface Settings {
   web_console_port: number;
   web_console_lan: boolean;
   web_console_token: string;
+  update_accelerator: string;
+}
+
+export interface UpdateStatus {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  phase: 'idle' | 'checking' | 'up_to_date' | 'available' | 'downloading' | 'ready' | 'installing' | 'error' | string;
+  release_url: string;
+  release_notes: string;
+  published_at: string;
+  asset_name: string;
+  asset_size: number;
+  downloaded: number;
+  total_size: number;
+  percent: number;
+  speed_bps: number;
+  source: string;
+  source_url: string;
+  error: string | null;
+  install_mode: string;
 }
 
 export interface WebConsoleStatus {
@@ -497,6 +518,14 @@ async function webInvoke<T>(command: string, args?: Record<string, unknown>): Pr
       return httpJson<T>('/api/geoip/status');
     case 'download_geoip':
       return postJson<T>('/api/geoip/download', {});
+    case 'update_status':
+      return httpJson<T>('/api/update/status');
+    case 'update_check':
+      return postJson<T>('/api/update/check', {});
+    case 'update_download':
+      return postJson<T>('/api/update/download', {});
+    case 'update_install':
+      return postJson<T>('/api/update/install', {});
     case 'open_data_dir':
       throw new Error('网页端无法打开运行主机上的目录，请在桌面端设置页点击「打开目录」');
     case 'elevate':
@@ -634,6 +663,10 @@ export const cmd = {
   exportCsv: (kind: string, days: number) => call<string | null>('export_csv', { kind, days }),
   geoipStatus: () => call<GeoStatus>('geoip_status'),
   downloadGeoip: () => call<GeoStatus>('download_geoip'),
+  updateStatus: () => call<UpdateStatus>('update_status'),
+  updateCheck: () => call<UpdateStatus>('update_check'),
+  updateDownload: () => call<UpdateStatus>('update_download'),
+  updateInstall: () => call<void>('update_install'),
   openDataDir: () => call<void>('open_data_dir'),
   elevate: () => call<void>('elevate'),
   killProcess: (pid: number, name: string) => call<boolean>('kill_process', { pid, name }),

@@ -528,6 +528,35 @@ fn handle_conn(mut stream: TcpStream) {
             }
             Err(e) => send_error(&mut stream, "500 Internal Server Error", &e),
         },
+        // ------------------------- 应用内更新 -------------------------
+        ("GET", "/api/update/status") => {
+            send_json(&mut stream, "200 OK", &crate::update::status());
+        }
+        ("POST", "/api/update/check") => {
+            let prefix = state.settings.lock().unwrap().update_accelerator.clone();
+            match crate::update::check_update(&prefix) {
+                Ok(st) => send_json(&mut stream, "200 OK", &st),
+                Err(e) => send_error(&mut stream, "500 Internal Server Error", &e),
+            }
+        }
+        ("POST", "/api/update/download") => {
+            let prefix = state.settings.lock().unwrap().update_accelerator.clone();
+            match crate::update::start_download(prefix) {
+                Ok(st) => send_json(&mut stream, "200 OK", &st),
+                Err(e) => send_error(&mut stream, "400 Bad Request", &e),
+            }
+        }
+        ("POST", "/api/update/install") => match crate::update::start_install() {
+            Ok(()) => {
+                send_json(&mut stream, "200 OK", &json!({ "ok": true }));
+                let app2 = app.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(900));
+                    app2.exit(0);
+                });
+            }
+            Err(e) => send_error(&mut stream, "400 Bad Request", &e),
+        },
         ("GET", "/api/export_csv") => {
             let kind = q_str(&query, "kind", "daily");
             let days = q_u32(&query, "days", 7);

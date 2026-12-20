@@ -1,5 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { cmd, isWeb, type ClashStatus, type GeoStatus, type MetaInfo, type Settings, type WebConsoleStatus } from '../api';
+import {
+  cmd,
+  isWeb,
+  type ClashStatus,
+  type GeoStatus,
+  type MetaInfo,
+  type Settings,
+  type UpdateStatus,
+  type WebConsoleStatus,
+} from '../api';
+import { fmtBytes, fmtRate } from '../format';
 
 interface Props {
   settings: Settings;
@@ -81,6 +91,12 @@ export default function SettingsPage({ settings, meta, onApply, onAutostart, onE
   const [geoBusy, setGeoBusy] = useState(false);
   const [geoMsg, setGeoMsg] = useState<string | null>(null);
   const [clashStatus, setClashStatus] = useState<ClashStatus | null>(null);
+  const [updateAccelText, setUpdateAccelText] = useState(settings.update_accelerator ?? '');
+  const [upd, setUpd] = useState<UpdateStatus | null>(null);
+  const [updBusy, setUpdBusy] = useState<'' | 'check' | 'download' | 'install'>('');
+  const [updMsg, setUpdMsg] = useState<string | null>(null);
+  const updAutoCheckedRef = useRef(false);
+  const versionAtMountRef = useRef(meta.version);
 
   // 保存序列号：只让最后一次保存的结果生效，避免快速连续点击时旧响应覆盖新状态
   const seqRef = useRef(0);
@@ -137,6 +153,10 @@ export default function SettingsPage({ settings, meta, onApply, onAutostart, onE
     setWebTokenText(settings.web_console_token ?? '');
   }, [settings.web_console_token]);
 
+  useEffect(() => {
+    setUpdateAccelText(settings.update_accelerator ?? '');
+  }, [settings.update_accelerator]);
+
   const excludedKey = (settings.excluded_processes ?? []).join('\n');
   useEffect(() => {
     setExcludedText(excludedKey);
@@ -183,6 +203,14 @@ export default function SettingsPage({ settings, meta, onApply, onAutostart, onE
     return () => window.clearTimeout(id);
   }, [webTokenText, apply]);
 
+  // 更新加速地址：输入停止 0.6 秒后自动保存
+  useEffect(() => {
+    const t = updateAccelText.trim();
+    if (t === (latestRef.current.update_accelerator ?? '')) return;
+    const id = window.setTimeout(() => apply({ update_accelerator: t }), 600);
+    return () => window.clearTimeout(id);
+  }, [updateAccelText, apply]);
+
   useEffect(() => {
     cmd.geoipStatus()
       .then(setGeo)
@@ -205,6 +233,38 @@ export default function SettingsPage({ settings, meta, onApply, onAutostart, onE
     return () => {
       alive = false;
       window.clearInterval(id);
+    };
+  }, []);
+
+  // 更新状态轮询；首次进入设置页时若尚未检查过，自动检查一次
+  useEffect(() => {
+    let alive = true;
+    let timer = 0;
+    const load = async () => {
+      try {
+        const s = await cmd.updateStatus();
+        if (!alive) return;
+        setUpd(s);
+        if (!updAutoCheckedRef.current && s.phase === 'idle') {
+          updAutoCheckedRef.current = true;
+          try {
+            const ns = await cmd.updateCheck();
+            if (!alive) return;
+            setUpd(ns);
+            if (ns.phase === 'error') setUpdMsg(ns.error || '检查更新失败');
+          } catch (e) {
+            if (alive) setUpdMsg(String(e));
+          }
+        }
+      } catch {
+        // 忽略瞬时错误
+      }
+      if (alive) timer = window.setTimeout(load, 700);
+    };
+    load();
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
     };
   }, []);
 
@@ -260,6 +320,65 @@ export default function SettingsPage({ settings, meta, onApply, onAutostart, onE
     }
   };
 
+  const checkUpdate = async () => {
+    setUpdBusy('check');
+    setUpdMsg(null);
+    try {
+      const s = await cmd.updateCheck();
+      setUpd(s);
+      if (s.phase === 'up_to_date') setUpdMsg(`当前已是最新版本 v${s.current_version}`);
+      else if (s.has_update) setUpdMsg(`发现新版本 v${s.latest_version}`);
+    } catch (e) {
+      setUpdMsg(String(e));
+    } finally {
+      setUpdBusy('');
+    }
+  };
+
+  const downloadUpdate = async () => {
+    setUpdBusy('download');
+    setUpdMsg(null);
+    try {
+      const s = await cmd.updateDownload();
+      setUpd(s);
+    } catch (e) {
+      setUpdMsg(String(e));
+    } finally {
+      setUpdBusy('');
+    }
+  };
+
+  const installUpdate = async () => {
+    if (!window.confirm('将退出 NetPulse，完成更新后自动重新启动。现在安装吗？')) return;
+    setUpdBusy('install');
+    setUpdMsg('正在安装并重启…');
+    try {
+      await cmd.updateInstall();
+    } catch {
+      // 进程退出时连接可能中断，继续轮询重启后的版本
+    }
+    setUpd((prev) => (prev ? { ...prev, phase: 'installing' } : prev));
+    const started = Date.now();
+    const poll = async () => {
+      if (Date.now() - started > 90000) {
+        setUpdBusy('');
+        setUpdMsg('未检测到新版本启动，请手动启动 NetPulse');
+        return;
+      }
+      try {
+        const m = await cmd.getMeta();
+        if (m.version !== versionAtMountRef.current) {
+          window.location.reload();
+          return;
+        }
+      } catch {
+        // 更新重启期间服务短暂不可用
+      }
+      window.setTimeout(poll, 1200);
+    };
+    window.setTimeout(poll, 2500);
+  };
+
   const toggleClashPlugin = (enable: boolean) => {
     const set = new Set(latestRef.current.plugins ?? []);
     if (enable) set.add('mihomo-source');
@@ -313,6 +432,11 @@ export default function SettingsPage({ settings, meta, onApply, onAutostart, onE
     webPortNum < 1024 ||
     webPortNum > 65535 ||
     webPortNum !== settings.web_console_port;
+
+  const updPhase = upd?.phase ?? 'idle';
+  const updPct = Math.max(0, Math.min(100, Number(upd?.percent) || 0));
+  const updHasUpdate = !!upd?.has_update;
+  const updErrorText = updMsg || upd?.error || null;
 
   return (
     <div className="page page-scroll">
@@ -677,6 +801,118 @@ export default function SettingsPage({ settings, meta, onApply, onAutostart, onE
           </div>
           <div className="set-desc">
             数据来源：GetIfTable2（网卡计数 / 链路速率）、WMI 无线接口 API（当前 Wi-Fi）、GetExtendedTcpTable / UdpTable（连接表）、ETW Kernel-Network（进程与每流字节数）。本机回环（127.0.0.1）不计入；局域网 / 外网按远端地址划分。
+          </div>
+        </section>
+
+        <section className="card set-card">
+          <h2>软件更新</h2>
+          <div className="set-row">
+            <div>
+              <div className="set-label">
+                当前版本 v{meta.version}{' '}
+                {updPhase === 'checking' && <span className="pill">检查中</span>}
+                {updPhase === 'available' && upd?.latest_version && (
+                  <span className="pill pill-ok">发现新版本 v{upd.latest_version}</span>
+                )}
+                {updPhase === 'up_to_date' && <span className="pill pill-ok">已是最新</span>}
+                {updPhase === 'downloading' && (
+                  <span className="pill pill-warn">下载中 {updPct.toFixed(0)}%</span>
+                )}
+                {updPhase === 'ready' && <span className="pill pill-ok">已下载，待安装</span>}
+                {updPhase === 'installing' && <span className="pill pill-warn">安装中</span>}
+                {updPhase === 'error' && <span className="pill pill-warn">更新失败</span>}
+              </div>
+              <div className="set-desc">
+                应用内检查 GitHub 最新 Release 并下载更新：优先使用下方加速地址与内置 GitHub
+                加速源，失败时自动切换下一个源，最后回退 GitHub 直连；更新包会校验文件大小、可执行文件头与
+                SHA-256，校验通过后在本机安装并自动重启。
+                {upd?.install_mode === 'installed'
+                  ? '当前为安装版，将静默运行 NSIS 安装包完成更新。'
+                  : '当前为便携版，将直接替换程序文件并重启。'}
+              </div>
+              {updHasUpdate && updPhase === 'available' && upd?.release_notes && (
+                <div className="update-notes">{upd.release_notes}</div>
+              )}
+              {updHasUpdate && (updPhase === 'available' || updPhase === 'error') && upd && (
+                <div className="set-msg">
+                  {upd.latest_version ? `最新版本 v${upd.latest_version}` : ''}
+                  {upd.asset_name ? ` · ${upd.asset_name}` : ''}
+                  {upd.asset_size > 0 ? ` · ${fmtBytes(upd.asset_size, settings.unit_binary)}` : ''}
+                </div>
+              )}
+              {updPhase === 'downloading' && upd && (
+                <div className="update-progress">
+                  <div className="progress">
+                    <div className="progress-bar" style={{ width: `${updPct}%` }} />
+                  </div>
+                  <div className="set-msg">
+                    已下载 {fmtBytes(upd.downloaded, settings.unit_binary)}
+                    {upd.total_size > 0 ? ` / ${fmtBytes(upd.total_size, settings.unit_binary)}` : ''}
+                    {` · ${fmtRate(upd.speed_bps, settings.unit_binary)}`}
+                    {upd.source ? ` · ${upd.source}` : ''}
+                  </div>
+                </div>
+              )}
+              {updPhase === 'ready' && upd && (
+                <div className="set-msg">
+                  更新包已下载{upd.source ? `（来自 ${upd.source}）` : ''}并通过校验，点击「立即安装并重启」完成更新。
+                </div>
+              )}
+              {updErrorText && (
+                <div className={`set-msg ${updPhase === 'error' || updMsg ? 'err-text' : ''}`}>
+                  {updErrorText}
+                </div>
+              )}
+            </div>
+            <div className="update-actions">
+              {updPhase === 'ready' ? (
+                <button className="btn btn-primary" disabled={updBusy !== ''} onClick={installUpdate}>
+                  {updBusy === 'install' ? '正在重启…' : '立即安装并重启'}
+                </button>
+              ) : updHasUpdate && (updPhase === 'available' || updPhase === 'error') ? (
+                <>
+                  <button
+                    className="btn btn-primary"
+                    disabled={updBusy !== ''}
+                    onClick={downloadUpdate}
+                  >
+                    {updBusy === 'download'
+                      ? '正在准备下载…'
+                      : updPhase === 'error'
+                        ? '重新下载'
+                        : '下载更新'}
+                  </button>
+                  <button className="btn" disabled={updBusy !== ''} onClick={checkUpdate}>
+                    {updBusy === 'check' ? '检查中…' : '重新检查'}
+                  </button>
+                </>
+              ) : (
+                <button
+                  className="btn"
+                  disabled={updBusy !== '' || updPhase === 'downloading' || updPhase === 'installing'}
+                  onClick={checkUpdate}
+                >
+                  {updBusy === 'check' || updPhase === 'checking' ? '检查中…' : '检查更新'}
+                </button>
+              )}
+            </div>
+          </div>
+          <div className="set-row">
+            <div>
+              <div className="set-label">更新加速地址（可选）</div>
+              <div className="set-desc">
+                用于加速 GitHub Release 更新包下载的代理前缀，例如 https://gh-proxy.org/ 。可填多个，用逗号分隔，按顺序优先尝试；留空则自动使用内置加速源（gh-proxy.org、ghfile.geekertao.top、gh-proxy.com）并回退 GitHub 直连。修改后自动保存，下次下载生效。
+              </div>
+            </div>
+            <input
+              type="text"
+              className="input text-input"
+              placeholder="留空自动使用内置加速源"
+              autoComplete="off"
+              spellCheck={false}
+              value={updateAccelText}
+              onChange={(e) => setUpdateAccelText(e.target.value)}
+            />
           </div>
         </section>
 

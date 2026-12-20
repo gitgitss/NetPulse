@@ -792,6 +792,37 @@ pub async fn kill_process(pid: u32, name: String) -> Result<bool, String> {
     Ok(true)
 }
 
+// ------------------------- 应用内更新 -------------------------
+
+#[tauri::command]
+pub fn update_status() -> crate::update::UpdateStatus {
+    crate::update::status()
+}
+
+#[tauri::command]
+pub async fn update_check(state: State<'_, AppState>) -> Result<crate::update::UpdateStatus, String> {
+    let prefix = state.settings.lock().unwrap().update_accelerator.clone();
+    tauri::async_runtime::spawn_blocking(move || crate::update::check_update(&prefix))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn update_download(state: State<AppState>) -> Result<crate::update::UpdateStatus, String> {
+    let prefix = state.settings.lock().unwrap().update_accelerator.clone();
+    crate::update::start_download(prefix)
+}
+
+#[tauri::command]
+pub fn update_install(app: AppHandle) -> Result<(), String> {
+    crate::update::start_install()?;
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        app.exit(0);
+    });
+    Ok(())
+}
+
 /// 提供给前端调试：未使用的 Ipv4Addr 引用保持导入整洁
 #[allow(dead_code)]
 fn _unused() -> IpAddr {
