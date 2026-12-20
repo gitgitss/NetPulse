@@ -2,8 +2,10 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   cmd,
   isWeb,
+  listenReleaseMemory,
   listenSettings,
   listenTick,
+  listenUiVisibility,
   splitTotal,
   type MetaInfo,
   type Settings,
@@ -11,6 +13,7 @@ import {
   type SplitPoint,
 } from './api';
 import { fmtRate } from './format';
+import { isUiHidden, setUiHidden } from './uiVisibility';
 import Overview from './pages/Overview';
 import Connections from './pages/Connections';
 import History from './pages/History';
@@ -84,7 +87,7 @@ export default function App() {
         document.documentElement.dataset.mica = m.mica ? '1' : '0';
         // 桌面端走 Tauri 事件；网页端走 HTTP 轮询，回调协议保持一致
         un = await listenTick((p) => {
-          if (disposed) return;
+          if (disposed || isUiHidden()) return;
           setSnap(p);
           setMeta((prev) => (prev ? { ...prev, etw_active: p.etw_active, etw_error: p.etw_error } : prev));
           setPoints((prev) => {
@@ -125,6 +128,64 @@ export default function App() {
     });
     return () => cancelAnimationFrame(id);
   }, [loaded]);
+
+  // 后台轻量模式：主窗口隐藏 / 最小化时暂停界面更新与轮询，恢复时立即拉取最新快照；
+  // 达到设定时长后后端会挂起 WebView2，这里同时清空图表历史数据。
+  useEffect(() => {
+    let disposed = false;
+    let unVis: (() => void) | undefined;
+    let unRel: (() => void) | undefined;
+    let wasHidden = isUiHidden();
+    const refresh = async () => {
+      try {
+        const s = await cmd.getSnapshot();
+        if (disposed || !s) return;
+        setSnap(s);
+        setMeta((prev) => (prev ? { ...prev, etw_active: s.etw_active, etw_error: s.etw_error } : prev));
+      } catch {
+        // 忽略瞬时错误
+      }
+    };
+    const onChange = (h: boolean) => {
+      if (wasHidden === h) return;
+      wasHidden = h;
+      setUiHidden(h);
+      if (!h) refresh();
+    };
+    if (!isWeb) {
+      (async () => {
+        try {
+          const a = await listenUiVisibility((visible) => {
+            if (!disposed) onChange(!visible);
+          });
+          if (disposed) {
+            a();
+            return;
+          }
+          unVis = a;
+          const b = await listenReleaseMemory(() => {
+            if (!disposed) setPoints([]);
+          });
+          if (disposed) b();
+          else unRel = b;
+        } catch {
+          // 忽略事件订阅失败
+        }
+      })();
+    }
+    const onDocVis = () => {
+      if (document.hidden) onChange(true);
+      else onChange(false);
+    };
+    document.addEventListener('visibilitychange', onDocVis);
+    if (document.hidden) onChange(true);
+    return () => {
+      disposed = true;
+      document.removeEventListener('visibilitychange', onDocVis);
+      unVis?.();
+      unRel?.();
+    };
+  }, []);
 
   useEffect(() => {
     if (settings) applyTheme(settings.theme);

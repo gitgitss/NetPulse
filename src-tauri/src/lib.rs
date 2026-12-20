@@ -11,6 +11,7 @@ mod store;
 mod update;
 mod util;
 mod webcfg;
+mod webview_mode;
 
 use engine::AppState;
 use tauri::menu::{Menu, MenuItem};
@@ -18,10 +19,26 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{Manager, RunEvent, WindowEvent};
 
 fn show_main(app: &tauri::AppHandle) {
+    webview_mode::set_ui_hidden(app, false);
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
         let _ = w.unminimize();
         let _ = w.set_focus();
+    }
+}
+
+/// 重新启动当前程序：等当前进程退出约 1 秒后由 cmd 启动新的进程，避免单实例插件互相拦截。
+pub fn restart_process() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if let Ok(exe) = std::env::current_exe() {
+            let cmdline = format!("ping -n 2 127.0.0.1 >NUL & start \"\" \"{}\"", exe.display());
+            let _ = std::process::Command::new("cmd.exe")
+                .args(["/C", &cmdline])
+                .creation_flags(0x08000000)
+                .spawn();
+        }
     }
 }
 
@@ -53,6 +70,7 @@ pub fn run() {
             commands::win_toggle_maximize,
             commands::win_hide,
             commands::win_close,
+            commands::restart_app,
             commands::quit_app,
             commands::get_snapshot,
             commands::get_meta,
@@ -116,20 +134,49 @@ pub fn run() {
                 })
                 .build(app)?;
 
+            // 主窗口：在读取设置后通过 WebviewWindowBuilder 创建，便于把硬件加速 / 渲染 GPU 设置
+            // 转成 WebView2 启动参数（additional_browser_args）；配置中的窗口参数保持等价：
+            // 1200×780，最小 980×640，无边框、透明、阴影、居中、初始隐藏。
+            let mut wb = tauri::WebviewWindowBuilder::new(
+                app,
+                "main",
+                tauri::WebviewUrl::App("index.html".into()),
+            )
+            .title("NetPulse")
+            .inner_size(1200.0, 780.0)
+            .min_inner_size(980.0, 640.0)
+            .visible(false)
+            .decorations(false)
+            .transparent(true)
+            .shadow(true)
+            .resizable(true)
+            .center();
+            #[cfg(windows)]
+            {
+                let args = webview_mode::browser_args(&settings);
+                wb = wb.additional_browser_args(&args);
+            }
+            let win = wb.build()?;
+
             // 主窗口：关闭按钮 → 隐藏到托盘（可在设置里改）
-            let win = app.get_webview_window("main").expect("缺少主窗口");
             let w_handle = handle.clone();
-            win.on_window_event(move |event| {
-                if let WindowEvent::CloseRequested { api, .. } = event {
+            let ev_handle = handle.clone();
+            win.on_window_event(move |event| match event {
+                WindowEvent::CloseRequested { api, .. } => {
                     let st = w_handle.state::<AppState>();
                     let close_tray = st.settings.lock().unwrap().close_to_tray;
                     if close_tray {
                         api.prevent_close();
+                        webview_mode::set_ui_hidden(&w_handle, true);
                         if let Some(w) = w_handle.get_webview_window("main") {
                             let _ = w.hide();
                         }
                     }
                 }
+                WindowEvent::Resized(_) | WindowEvent::Focused(_) => {
+                    webview_mode::sync_ui_visibility(&ev_handle);
+                }
+                _ => {}
             });
 
             // Windows 11 Mica 材质（失败则回退为不透明纯色背景）

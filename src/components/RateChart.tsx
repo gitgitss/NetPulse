@@ -7,6 +7,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import { fmtRate } from '../format';
+import { isUiHidden, useUiHidden } from '../uiVisibility';
 
 export interface RatePoint {
   rx: number;
@@ -140,6 +141,7 @@ export default function RateChart({ data, binary, capacity = 60, height = 150, i
   const hoverTxRef = useRef<SVGCircleElement>(null);
   const [hoverX, setHoverX] = useState<number | null>(null);
   hoverXRef.current = hoverX;
+  const uiHidden = useUiHidden();
 
   // 画布两端各留一个采样用于平顺滑入 / 滑出；曲线只在数据到来（约每秒一次）时重建，
   // 帧间滚动由 WAAPI 直接对 SVG <g> 做 GPU transform 动画，不再每帧触发 React 重渲染。
@@ -167,7 +169,7 @@ export default function RateChart({ data, binary, capacity = 60, height = 150, i
     animRef.current?.cancel();
     animRef.current = null;
     const shiftPct = -(spacing / vbW) * 100;
-    if (document.hidden) {
+    if (document.hidden || isUiHidden()) {
       el.style.transform = 'translateX(0%)';
       return;
     }
@@ -185,7 +187,7 @@ export default function RateChart({ data, binary, capacity = 60, height = 150, i
       animRef.current?.cancel();
       animRef.current = null;
     };
-  }, [tick, intervalMs, startAnim]);
+  }, [tick, intervalMs, startAnim, uiHidden]);
 
   // 最小化到托盘 / 页面不可见时停止合成动画，恢复可见后再继续
   useEffect(() => {

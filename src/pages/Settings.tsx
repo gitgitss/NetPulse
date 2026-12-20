@@ -10,6 +10,7 @@ import {
   type WebConsoleStatus,
 } from '../api';
 import { fmtBytes, fmtRate } from '../format';
+import { useUiHidden } from '../uiVisibility';
 
 interface Props {
   settings: Settings;
@@ -97,6 +98,7 @@ export default function SettingsPage({ settings, meta, onApply, onAutostart, onE
   const [updMsg, setUpdMsg] = useState<string | null>(null);
   const updAutoCheckedRef = useRef(false);
   const versionAtMountRef = useRef(meta.version);
+  const uiHidden = useUiHidden();
 
   // 保存序列号：只让最后一次保存的结果生效，避免快速连续点击时旧响应覆盖新状态
   const seqRef = useRef(0);
@@ -167,8 +169,9 @@ export default function SettingsPage({ settings, meta, onApply, onAutostart, onE
     setLanRulesText(lanRulesKey);
   }, [lanRulesKey]);
 
-  // 网页配置服务运行状态轮询
+  // 网页配置服务运行状态轮询（窗口隐藏到后台时暂停）
   useEffect(() => {
+    if (uiHidden) return;
     let alive = true;
     const load = () => {
       cmd
@@ -184,7 +187,7 @@ export default function SettingsPage({ settings, meta, onApply, onAutostart, onE
       alive = false;
       window.clearInterval(id);
     };
-  }, []);
+  }, [uiHidden]);
 
   // 网页配置端口：输入停止 0.6 秒后自动保存（1024–65535 的合法整数）
   useEffect(() => {
@@ -217,8 +220,9 @@ export default function SettingsPage({ settings, meta, onApply, onAutostart, onE
       .catch(() => {});
   }, []);
 
-  // 插件状态（Clash 控制 API 连接情况）
+  // 插件状态（Clash 控制 API 连接情况；窗口隐藏到后台时暂停轮询）
   useEffect(() => {
+    if (uiHidden) return;
     let alive = true;
     const load = () => {
       cmd
@@ -234,10 +238,11 @@ export default function SettingsPage({ settings, meta, onApply, onAutostart, onE
       alive = false;
       window.clearInterval(id);
     };
-  }, []);
+  }, [uiHidden]);
 
-  // 更新状态轮询；首次进入设置页时若尚未检查过，自动检查一次
+  // 更新状态轮询；首次进入设置页时若尚未检查过，自动检查一次（窗口隐藏到后台时暂停）
   useEffect(() => {
+    if (uiHidden) return;
     let alive = true;
     let timer = 0;
     const load = async () => {
@@ -266,7 +271,7 @@ export default function SettingsPage({ settings, meta, onApply, onAutostart, onE
       alive = false;
       window.clearTimeout(timer);
     };
-  }, []);
+  }, [uiHidden]);
 
   // 保留天数：输入停止 0.5 秒后自动保存（仅在 7–3650 的合法整数时）
   useEffect(() => {
@@ -426,6 +431,22 @@ export default function SettingsPage({ settings, meta, onApply, onAutostart, onE
     window.setTimeout(() => setCopyMsg(null), 3000);
   };
 
+  const restartApp = async () => {
+    if (!window.confirm('将重启 NetPulse，使硬件加速 / 渲染 GPU 设置生效。现在重启吗？')) return;
+    setErr(null);
+    try {
+      await cmd.restartApp();
+    } catch (e) {
+      setErr(String(e));
+    }
+  };
+
+  const gpuOptionLabel = (v: string) =>
+    v === 'low' ? '低功耗 GPU' : v === 'high' ? '高性能 GPU' : '自动选择';
+  const renderDirty =
+    settings.hw_accel !== meta.effective_hw_accel ||
+    settings.render_gpu !== (meta.effective_render_gpu || 'auto');
+
   const webPortNum = Number(webPortText);
   const webPortDirty =
     !Number.isInteger(webPortNum) ||
@@ -502,6 +523,123 @@ export default function SettingsPage({ settings, meta, onApply, onAutostart, onE
               <div className="set-desc">开启时 1 KB = 1024 B；关闭后使用 1000 进制（部分网卡驱动、运营商按十进制标注）</div>
             </div>
             <Toggle checked={settings.unit_binary} onChange={(v) => apply({ unit_binary: v })} />
+          </div>
+        </section>
+
+        <section className="card set-card">
+          <h2>渲染与性能</h2>
+          {renderDirty && (
+            <div className="set-row render-restart-row">
+              <div>
+                <div className="set-label">
+                  渲染设置已修改 <span className="pill pill-warn">重启后生效</span>
+                </div>
+                <div className="set-desc">
+                  当前运行的仍是启动时的配置：{meta.effective_hw_accel ? '硬件加速开' : '硬件加速关'} ·{' '}
+                  {gpuOptionLabel(meta.effective_render_gpu || 'auto')}。
+                </div>
+              </div>
+              {isWeb ? (
+                <span className="muted small">请在运行主机的桌面端设置中重启</span>
+              ) : (
+                <button className="btn btn-primary" onClick={restartApp}>
+                  立即重启
+                </button>
+              )}
+            </div>
+          )}
+          <div className="set-row">
+            <div>
+              <div className="set-label">硬件加速</div>
+              <div className="set-desc">
+                使用 WebView2 GPU 渲染界面；关闭后改用 CPU 软件渲染，可降低 GPU / 显存占用，但 CPU 占用会上升，动画流畅度可能下降。修改后需重启 NetPulse 生效。
+              </div>
+            </div>
+            <Toggle checked={settings.hw_accel} onChange={(v) => apply({ hw_accel: v })} />
+          </div>
+          <div className="set-row">
+            <div>
+              <div className="set-label">渲染 GPU</div>
+              <div className="set-desc">
+                仅在开启硬件加速时生效，重启后生效。低功耗优先使用核显，高性能优先使用独显；实际选择仍取决于系统显卡驱动与可用 GPU。
+                {meta.gpus && meta.gpus.length > 0
+                  ? ` 检测到：${meta.gpus.join(' / ')}`
+                  : ' 未检测到可用显卡信息。'}
+              </div>
+            </div>
+            <div className="seg">
+              {[
+                ['auto', '自动'],
+                ['low', '低功耗'],
+                ['high', '高性能'],
+              ].map(([v, l]) => (
+                <button
+                  key={v}
+                  disabled={!settings.hw_accel}
+                  className={settings.render_gpu === v ? 'on' : ''}
+                  title={
+                    v === 'low'
+                      ? '核显 / 低功耗 GPU 优先'
+                      : v === 'high'
+                        ? '独显 / 高性能 GPU 优先'
+                        : '跟随系统默认选择'
+                  }
+                  onClick={() => apply({ render_gpu: v })}
+                >
+                  {l}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="set-row">
+            <div>
+              <div className="set-label">最小化 / 隐藏时的刷新间隔</div>
+              <div className="set-desc">
+                窗口最小化或隐藏到托盘后降低界面刷新频率，减少 WebView2 的 IPC、重绘与内存写入；后台统计、托盘提示和网页配置端口仍按正常频率工作。
+              </div>
+            </div>
+            <div className="seg">
+              {[
+                [1000, '1 秒'],
+                [2000, '2 秒'],
+                [5000, '5 秒'],
+                [10000, '10 秒'],
+                [30000, '30 秒'],
+              ].map(([v, l]) => (
+                <button
+                  key={v}
+                  className={settings.background_refresh_ms === v ? 'on' : ''}
+                  onClick={() => apply({ background_refresh_ms: v as number })}
+                >
+                  {l}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="set-row">
+            <div>
+              <div className="set-label">隐藏时释放内存</div>
+              <div className="set-desc">
+                窗口最小化或隐藏到托盘达到设定时长后，暂停 WebView2 渲染进程并清空界面图表缓存，降低后台内存占用；再次打开窗口时自动恢复，图表会重新积累。选择「不释放」则只降低刷新频率。
+              </div>
+            </div>
+            <div className="seg">
+              {[
+                [0, '不释放'],
+                [1, '1 分钟'],
+                [5, '5 分钟'],
+                [10, '10 分钟'],
+                [30, '30 分钟'],
+              ].map(([v, l]) => (
+                <button
+                  key={v}
+                  className={settings.release_memory_minutes === v ? 'on' : ''}
+                  onClick={() => apply({ release_memory_minutes: v as number })}
+                >
+                  {l}
+                </button>
+              ))}
+            </div>
           </div>
         </section>
 

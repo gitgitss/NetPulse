@@ -9,6 +9,7 @@ use crate::util::{self, data_dir, Pair, Split};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
@@ -90,6 +91,12 @@ pub struct MetaInfo {
     pub version: String,
     pub accent: String,
     pub mica: bool,
+    /// 本机检测到的显示适配器名称
+    pub gpus: Vec<String>,
+    /// 本次启动实际使用的硬件加速开关（用于设置页判断是否需要重启）
+    pub effective_hw_accel: bool,
+    /// 本次启动实际使用的渲染 GPU 偏好
+    pub effective_render_gpu: String,
 }
 
 #[derive(Clone, Serialize, Debug)]
@@ -158,6 +165,7 @@ pub struct Live {
     prev_iface: HashMap<u32, (u64, u64)>,
     last_tick_ms: u64,
     last_publish_ms: u64,
+    last_emit_ms: u64,
     session: Split,
     today: Split,
     today_date: String,
@@ -193,6 +201,12 @@ pub struct AppState {
     pub settings: Mutex<Settings>,
     pub inner: Mutex<Inner>,
     pub meta: Mutex<MetaInfo>,
+    /// 主窗口是否处于最小化 / 隐藏到托盘的后台状态
+    pub ui_hidden: AtomicBool,
+    /// 进入后台状态的时刻（毫秒时间戳；0 = 当前不在后台）
+    pub hidden_since_ms: AtomicU64,
+    /// WebView2 是否已因后台省内存而被挂起
+    pub webview_suspended: AtomicBool,
 }
 
 impl AppState {
@@ -234,10 +248,13 @@ impl AppState {
         });
         let admin = util::is_admin();
         let today = store.today_total();
+        let effective_hw_accel = settings.hw_accel;
+        let effective_render_gpu = settings.render_gpu.clone();
         let mut live = Live {
             prev_iface: HashMap::new(),
             last_tick_ms: 0,
             last_publish_ms: 0,
+            last_emit_ms: 0,
             session: Split::default(),
             today,
             today_date: chrono_now_date(),
@@ -267,6 +284,9 @@ impl AppState {
             version: env!("CARGO_PKG_VERSION").to_string(),
             accent: util::read_accent(),
             mica: false,
+            gpus: util::list_gpus(),
+            effective_hw_accel,
+            effective_render_gpu,
         };
         AppState {
             settings: Mutex::new(settings),
@@ -277,6 +297,9 @@ impl AppState {
                 live,
             }),
             meta: Mutex::new(meta),
+            ui_hidden: AtomicBool::new(false),
+            hidden_since_ms: AtomicU64::new(0),
+            webview_suspended: AtomicBool::new(false),
         }
     }
 }
@@ -1131,15 +1154,26 @@ pub fn tick(app: Option<&AppHandle>, state: &AppState) {
 
     let publish_every = settings.refresh_ms.max(250);
     let publish = live.last_publish_ms == 0 || now.saturating_sub(live.last_publish_ms) >= publish_every;
+    let ui_hidden = state.ui_hidden.load(Ordering::Relaxed);
+    // 后台轻量模式：最新快照仍按正常频率更新（网页配置端口不受影响），
+    // 但发给桌面 WebView 的 tick 事件按「最小化时的刷新间隔」降频。
+    let desktop_every = if ui_hidden {
+        settings.background_refresh_ms.max(250)
+    } else {
+        settings.refresh_ms.max(250)
+    };
+    let emit_tick = publish && (!ui_hidden || now.saturating_sub(live.last_emit_ms) >= desktop_every);
     if publish {
         live.last_publish_ms = now;
         *latest = Some(snap.clone());
+    }
+    if emit_tick {
+        live.last_emit_ms = now;
     }
     drop(inner_guard);
 
     if publish {
         if let Some(app) = app {
-            let _ = app.emit("tick", &snap);
             if settings.tray_tooltip {
                 if let Some(tray) = app.tray_by_id("main") {
                     let rt = snap.rate.total();
@@ -1152,6 +1186,14 @@ pub fn tick(app: Option<&AppHandle>, state: &AppState) {
                 }
             }
         }
+    }
+    if emit_tick {
+        if let Some(app) = app {
+            let _ = app.emit("tick", &snap);
+        }
+    }
+    if let Some(app) = app {
+        crate::webview_mode::maybe_release_memory(app, ui_hidden);
     }
 }
 

@@ -39,6 +39,14 @@ pub struct Settings {
     pub web_console_token: String,
     /// 更新下载加速地址（可选，多个用逗号分隔；留空自动使用内置 GitHub 加速源并按顺序回退）
     pub update_accelerator: String,
+    /// 是否启用 WebView2 硬件加速（false = 使用 CPU 软件渲染，重启后生效）
+    pub hw_accel: bool,
+    /// 渲染 GPU 偏好：auto / low（核显优先）/ high（独显优先），仅在开启硬件加速时生效，重启后生效
+    pub render_gpu: String,
+    /// 窗口最小化或隐藏到托盘后的界面刷新间隔（毫秒）
+    pub background_refresh_ms: u64,
+    /// 窗口隐藏后释放 WebView2 / 图表内存的等待分钟数（0 = 不释放）
+    pub release_memory_minutes: u64,
 }
 
 impl Default for Settings {
@@ -61,6 +69,10 @@ impl Default for Settings {
             web_console_lan: true,
             web_console_token: String::new(),
             update_accelerator: String::new(),
+            hw_accel: true,
+            render_gpu: "auto".into(),
+            background_refresh_ms: 5000,
+            release_memory_minutes: 10,
         }
     }
 }
@@ -112,6 +124,15 @@ impl Settings {
         self.update_accelerator = self.update_accelerator.trim().to_string();
         if self.update_accelerator.chars().count() > 300 {
             self.update_accelerator = self.update_accelerator.chars().take(300).collect();
+        }
+        if !["auto", "low", "high"].contains(&self.render_gpu.as_str()) {
+            self.render_gpu = "auto".into();
+        }
+        if ![1000u64, 2000, 5000, 10000, 30000].contains(&self.background_refresh_ms) {
+            self.background_refresh_ms = 5000;
+        }
+        if ![0u64, 1, 5, 10, 30].contains(&self.release_memory_minutes) {
+            self.release_memory_minutes = 10;
         }
     }
 

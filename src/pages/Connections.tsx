@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { cmd, type ConnView, type MetaInfo, type Settings } from '../api';
 import { SearchGlyph } from '../components/Icons';
 import { fmtRate, stateClass } from '../format';
+import { useUiHidden } from '../uiVisibility';
 
 interface Props {
   settings: Settings;
@@ -96,6 +97,7 @@ export default function Connections({ settings, meta, onElevate }: Props) {
   const [netF, setNetF] = useState<'all' | 'lan' | 'wan'>('all');
   const [sort, setSort] = useState<SortState>({ key: 'rx', dir: 'desc' });
   const binary = settings.unit_binary;
+  const uiHidden = useUiHidden();
 
   const toggleSort = (key: SortKey) => {
     setSort((prev) =>
@@ -109,6 +111,7 @@ export default function Connections({ settings, meta, onElevate }: Props) {
     sort.key === key ? <span className="arrow">{sort.dir === 'asc' ? '↑' : '↓'}</span> : null;
 
   useEffect(() => {
+    if (uiHidden) return;
     let alive = true;
     const load = async () => {
       try {
@@ -127,7 +130,7 @@ export default function Connections({ settings, meta, onElevate }: Props) {
       alive = false;
       window.clearInterval(id);
     };
-  }, []);
+  }, [uiHidden]);
 
   const counts = useMemo(() => {
     let est = 0;

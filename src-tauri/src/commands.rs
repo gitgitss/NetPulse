@@ -15,13 +15,15 @@ use tauri::{AppHandle, State};
 // ------------------------- 窗口控制 -------------------------
 
 #[tauri::command]
-pub fn window_ready(window: tauri::WebviewWindow) {
+pub fn window_ready(app: AppHandle, window: tauri::WebviewWindow) {
+    crate::webview_mode::set_ui_hidden(&app, false);
     let _ = window.show();
     let _ = window.set_focus();
 }
 
 #[tauri::command]
-pub fn win_minimize(window: tauri::WebviewWindow) {
+pub fn win_minimize(app: AppHandle, window: tauri::WebviewWindow) {
+    crate::webview_mode::set_ui_hidden(&app, true);
     let _ = window.minimize();
 }
 
@@ -37,13 +39,20 @@ pub fn win_toggle_maximize(window: tauri::WebviewWindow) -> bool {
 }
 
 #[tauri::command]
-pub fn win_hide(window: tauri::WebviewWindow) {
+pub fn win_hide(app: AppHandle, window: tauri::WebviewWindow) {
+    crate::webview_mode::set_ui_hidden(&app, true);
     let _ = window.hide();
 }
 
 #[tauri::command]
 pub fn win_close(window: tauri::WebviewWindow) {
     let _ = window.close();
+}
+
+#[tauri::command]
+pub fn restart_app(app: AppHandle) {
+    crate::restart_process();
+    app.exit(0);
 }
 
 #[tauri::command]

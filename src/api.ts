@@ -109,6 +109,9 @@ export interface MetaInfo {
   version: string;
   accent: string;
   mica: boolean;
+  gpus: string[];
+  effective_hw_accel: boolean;
+  effective_render_gpu: string;
 }
 
 export interface Settings {
@@ -129,6 +132,10 @@ export interface Settings {
   web_console_lan: boolean;
   web_console_token: string;
   update_accelerator: string;
+  hw_accel: boolean;
+  render_gpu: string; // auto | low | high
+  background_refresh_ms: number;
+  release_memory_minutes: number;
 }
 
 export interface UpdateStatus {
@@ -543,6 +550,8 @@ async function webInvoke<T>(command: string, args?: Record<string, unknown>): Pr
     case 'win_close':
     case 'quit_app':
       return undefined as T;
+    case 'restart_app':
+      throw new Error('请在桌面端点击「立即重启」，网页端无法直接重启运行主机');
     case 'win_toggle_maximize':
       return false as T;
     default:
@@ -675,5 +684,24 @@ export const cmd = {
   winToggleMaximize: () => call<boolean>('win_toggle_maximize'),
   winHide: () => call<void>('win_hide'),
   winClose: () => call<void>('win_close'),
+  restartApp: () => call<void>('restart_app'),
   quitApp: () => call<void>('quit_app'),
 };
+
+/** 桌面端监听主窗口后台/恢复事件（隐藏、最小化、托盘恢复） */
+export async function listenUiVisibility(cb: (visible: boolean) => void): Promise<() => void> {
+  if (isWeb) return () => {};
+  const un = await listen<boolean>('ui-visibility', (e) => cb(e.payload));
+  return () => {
+    un();
+  };
+}
+
+/** 桌面端监听「隐藏后释放内存」事件：清空图表缓存等 */
+export async function listenReleaseMemory(cb: () => void): Promise<() => void> {
+  if (isWeb) return () => {};
+  const un = await listen('ui-release-memory', () => cb());
+  return () => {
+    un();
+  };
+}

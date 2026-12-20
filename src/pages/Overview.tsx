@@ -11,6 +11,7 @@ import {
 import { KindIcon, SignalBars, WifiGlyph } from '../components/Icons';
 import RateChart from '../components/RateChart';
 import { fmtBps, fmtBytes, fmtRate, kindLabel } from '../format';
+import { useUiHidden } from '../uiVisibility';
 
 interface Props {
   snap: Snapshot | null;
@@ -43,8 +44,10 @@ export default function Overview({ snap, settings, meta, points, onElevate }: Pr
     remoteWan: RankRow[];
   }>({ procLan: [], procWan: [], remoteLan: [], remoteWan: [] });
   const [rankLoaded, setRankLoaded] = useState(false);
+  const uiHidden = useUiHidden();
 
   useEffect(() => {
+    if (uiHidden) return;
     let alive = true;
     const load = async () => {
       try {
@@ -68,7 +71,7 @@ export default function Overview({ snap, settings, meta, points, onElevate }: Pr
       alive = false;
       window.clearInterval(id);
     };
-  }, [range, iface, ssid]);
+  }, [range, iface, ssid, uiHidden]);
 
   if (!snap) {
     return (

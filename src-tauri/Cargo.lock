@@ -2038,7 +2038,7 @@ dependencies = [
 
 [[package]]
 name = "netpulse"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "chrono",
  "maxminddb",
@@ -2050,8 +2050,10 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-single-instance",
  "tauri-plugin-window-state",
+ "webview2-com",
  "window-vibrancy",
  "windows 0.61.3",
+ "windows-core 0.62.2",
 ]
 
 [[package]]

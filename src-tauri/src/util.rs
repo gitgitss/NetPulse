@@ -176,7 +176,69 @@ pub fn read_accent() -> String {
     format!("#{:02x}{:02x}{:02x}", r, g, b)
 }
 
+pub fn is_virtual_gpu_name(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    [
+        "virtual",
+        "remote",
+        "basic display",
+        "indirect",
+        "parsec",
+        "gameviewer",
+        "spacedesk",
+        "mirror",
+        "iddsampledriver",
+        "meta display",
+        "oray",
+        "sunlogin",
+        "todesk",
+    ]
+    .iter()
+    .any(|k| n.contains(k))
+}
+
+/// 枚举本机实体显示适配器名称（读取显示类注册表项的 DriverDesc，过滤虚拟/远程显示适配器），用于设置页展示检测到的 GPU
+pub fn list_gpus() -> Vec<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+    let mut out: Vec<String> = Vec::new();
+    for i in 0..32 {
+        let sub = format!(
+            "SYSTEM\\CurrentControlSet\\Control\\Class\\{{4d36e968-e325-11ce-bfc1-08002be10318}}\\{:04}",
+            i
+        );
+        let sub_w = w(&sub);
+        let val_w = w("DriverDesc");
+        let mut buf = [0u16; 512];
+        let mut size: u32 = (buf.len() * 2) as u32;
+        let rc = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(sub_w.as_ptr()),
+                PCWSTR(val_w.as_ptr()),
+                RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                Some(&mut size),
+            )
+        };
+        if rc.0 != 0 {
+            continue;
+        }
+        let name = w16_trim(&buf).trim().to_string();
+        if name.is_empty()
+            || is_virtual_gpu_name(&name)
+            || out.iter().any(|x| x.eq_ignore_ascii_case(&name))
+        {
+            continue;
+        }
+        out.push(name);
+    }
+    out
+}
+
 /// 速率格式化（用于托盘提示），bytes/s → "1.2 MB/s"
+#[allow(dead_code)]
 pub fn fmt_rate(bytes_per_s: f64, binary: bool) -> String {
     let unit = if binary { 1024.0 } else { 1000.0 };
     let units = ["B/s", "KB/s", "MB/s", "GB/s"];

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { cmd, type HistoryData, type KeyStat, type PeriodData, type Settings } from '../api';
 import { fmtBytes, fmtClockHour, fmtPct, fmtShortDate } from '../format';
+import { useUiHidden } from '../uiVisibility';
 
 interface Props {
   settings: Settings;
@@ -313,6 +314,7 @@ function NetTrafficCard({
 
 export default function History({ settings }: Props) {
   const binary = settings.unit_binary;
+  const uiHidden = useUiHidden();
   const [days, setDays] = useState(7);
   const [data, setData] = useState<HistoryData | null>(null);
   const [tab, setTab] = useState<Tab>('iface');
@@ -349,20 +351,21 @@ export default function History({ settings }: Props) {
   }, []);
 
   useEffect(() => {
-    loadHistory(days);
-  }, [days, loadHistory]);
+    if (!uiHidden) loadHistory(days);
+  }, [days, loadHistory, uiHidden]);
 
   useEffect(() => {
-    loadBreakdown(tab, days);
-  }, [tab, days, loadBreakdown]);
+    if (!uiHidden) loadBreakdown(tab, days);
+  }, [tab, days, loadBreakdown, uiHidden]);
 
   useEffect(() => {
+    if (uiHidden) return;
     const id = window.setInterval(() => {
       loadHistory(days);
       loadBreakdown(tab, days);
     }, 30_000);
     return () => window.clearInterval(id);
-  }, [days, tab, loadHistory, loadBreakdown]);
+  }, [days, tab, loadHistory, loadBreakdown, uiHidden]);
 
   // 加载下钻时段的流量明细
   useEffect(() => {
