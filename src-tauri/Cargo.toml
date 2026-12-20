@@ -3,6 +3,7 @@ name = "netpulse"
 version = "0.2.6"
 description = "NetPulse — 网卡 / Wi-Fi / 进程 / 连接 / 历史流量监视器"
 authors = ["NetPulse"]
+license = "MIT"
 edition = "2021"
 
 [lib]
