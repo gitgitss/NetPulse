@@ -1,6 +1,6 @@
 import {
+  useCallback,
   useEffect,
-  useId,
   useLayoutEffect,
   useRef,
   useState,
@@ -132,31 +132,17 @@ export default function RateChart({ data, binary, capacity = 60, height = 150, i
   const H = 140;
   const TOP = 10;
 
-  const clipId = `rc-clip-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
   const plotRef = useRef<HTMLDivElement>(null);
-  const startRef = useRef<number>(performance.now());
-  const [phase, setPhase] = useState(0);
+  const shiftRef = useRef<HTMLDivElement>(null);
+  const animRef = useRef<Animation | null>(null);
+  const hoverXRef = useRef<number | null>(null);
+  const hoverRxRef = useRef<SVGCircleElement>(null);
+  const hoverTxRef = useRef<SVGCircleElement>(null);
   const [hoverX, setHoverX] = useState<number | null>(null);
+  hoverXRef.current = hoverX;
 
-  // 每个新采样到来时，从头开始匀速推进一个采样间隔
-  useLayoutEffect(() => {
-    startRef.current = performance.now();
-    setPhase(0);
-  }, [tick, intervalMs]);
-
-  useEffect(() => {
-    let raf = 0;
-    const loop = (now: number) => {
-      const dur = Math.max(100, intervalMs);
-      const next = Math.min(1, Math.max(0, (now - startRef.current) / dur));
-      setPhase((prev) => (Math.abs(prev - next) > 0.0005 ? next : prev));
-      raf = requestAnimationFrame(loop);
-    };
-    raf = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf);
-  }, [intervalMs]);
-
-  // 画布两端各留一个采样用于平顺滑入 / 滑出
+  // 画布两端各留一个采样用于平顺滑入 / 滑出；曲线只在数据到来（约每秒一次）时重建，
+  // 帧间滚动由 WAAPI 直接对 SVG <g> 做 GPU transform 动画，不再每帧触发 React 重渲染。
   const slots = capacity + 2;
   const padded: RatePoint[] = [];
   const real = data.slice(-slots);
@@ -166,13 +152,102 @@ export default function RateChart({ data, binary, capacity = 60, height = 150, i
   const maxVal = Math.max(1024, ...padded.map((p) => Math.max(p.rx, p.tx)));
   const niceMax = niceCeil(maxVal);
   const spacing = W / capacity;
-  const xAt = (i: number) => W + spacing * (1 - phase) - spacing * (slots - 1 - i);
+  const vbW = W + spacing * 2;
+  const xAt = (i: number) => spacing * i;
   const yAt = (v: number) => H - (v / niceMax) * (H - TOP);
 
   const rxPts: Pt[] = padded.map((p, i) => ({ x: xAt(i), y: yAt(p.rx) }));
   const txPts: Pt[] = padded.map((p, i) => ({ x: xAt(i), y: yAt(p.tx) }));
   const rxCurve = buildCurve(rxPts, H);
   const txCurve = buildCurve(txPts, H);
+
+  const startAnim = useCallback(() => {
+    const el = shiftRef.current;
+    if (!el) return;
+    animRef.current?.cancel();
+    animRef.current = null;
+    const shiftPct = -(spacing / vbW) * 100;
+    if (document.hidden) {
+      el.style.transform = 'translateX(0%)';
+      return;
+    }
+    const dur = Math.max(100, intervalMs);
+    animRef.current = el.animate(
+      [{ transform: 'translateX(0%)' }, { transform: `translateX(${shiftPct}%)` }],
+      { duration: dur, easing: 'linear', fill: 'forwards' },
+    );
+  }, [intervalMs, spacing, vbW]);
+
+  // 每个新采样到来时，从头开始匀速推进一个采样间隔
+  useLayoutEffect(() => {
+    startAnim();
+    return () => {
+      animRef.current?.cancel();
+      animRef.current = null;
+    };
+  }, [tick, intervalMs, startAnim]);
+
+  // 最小化到托盘 / 页面不可见时停止合成动画，恢复可见后再继续
+  useEffect(() => {
+    const onVisibility = () => {
+      const el = shiftRef.current;
+      if (document.hidden) {
+        animRef.current?.cancel();
+        animRef.current = null;
+        if (el) el.style.transform = 'translateX(0%)';
+      } else {
+        startAnim();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [startAnim]);
+
+  const updateHover = useCallback(() => {
+    const x = hoverXRef.current;
+    const rxDot = hoverRxRef.current;
+    const txDot = hoverTxRef.current;
+    if (x === null || !rxDot || !txDot) return;
+    const anim = animRef.current;
+    let phase = 0;
+    if (anim) {
+      const dur = Math.max(100, intervalMs);
+      const ct = anim.currentTime;
+      const ms = typeof ct === 'number' ? ct : 0;
+      phase = Math.min(1, Math.max(0, ms / dur));
+    }
+    // 曲线在静止坐标系中为 phase=0 的路径，当前帧相对画布左移了 spacing * phase
+    const baseX = x + spacing * phase;
+    const yRx = yOnCurve(rxCurve.segs, baseX);
+    const yTx = yOnCurve(txCurve.segs, baseX);
+    if (yRx === null) {
+      rxDot.style.display = 'none';
+    } else {
+      rxDot.style.display = '';
+      rxDot.setAttribute('cx', x.toFixed(2));
+      rxDot.setAttribute('cy', yRx.toFixed(2));
+    }
+    if (yTx === null) {
+      txDot.style.display = 'none';
+    } else {
+      txDot.style.display = '';
+      txDot.setAttribute('cx', x.toFixed(2));
+      txDot.setAttribute('cy', yTx.toFixed(2));
+    }
+  }, [intervalMs, spacing, rxCurve.segs, txCurve.segs]);
+
+  // 仅在鼠标悬停曲线时运行轻量 rAF 更新交点位置（不触发 React 重渲染）
+  useEffect(() => {
+    if (hoverX === null) return;
+    let raf = 0;
+    const loop = () => {
+      updateHover();
+      raf = requestAnimationFrame(loop);
+    };
+    updateHover();
+    raf = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(raf);
+  }, [hoverX, updateHover]);
 
   const hoverRx = hoverX === null ? null : yOnCurve(rxCurve.segs, hoverX);
   const hoverTx = hoverX === null ? null : yOnCurve(txCurve.segs, hoverX);
@@ -199,28 +274,38 @@ export default function RateChart({ data, binary, capacity = 60, height = 150, i
         onPointerMove={onMove}
         onPointerLeave={() => setHoverX(null)}
       >
-        <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" style={{ height }}>
-          <defs>
-            <clipPath id={clipId}>
-              <rect x="0" y="0" width={W} height={H} />
-            </clipPath>
-          </defs>
-          <g clipPath={`url(#${clipId})`}>
-            {[0.25, 0.5, 0.75].map((f) => (
-              <line
-                key={f}
-                x1="0"
-                x2={W}
-                y1={gridY(f)}
-                y2={gridY(f)}
-                className="grid"
-                vectorEffect="non-scaling-stroke"
-              />
-            ))}
+        <svg
+          className="ratechart-base"
+          viewBox={`0 0 ${W} ${H}`}
+          preserveAspectRatio="none"
+          style={{ height }}
+        >
+          {[0.25, 0.5, 0.75].map((f) => (
+            <line
+              key={f}
+              x1="0"
+              x2={W}
+              y1={gridY(f)}
+              y2={gridY(f)}
+              className="grid"
+              vectorEffect="non-scaling-stroke"
+            />
+          ))}
+        </svg>
+        <div
+          className="ratechart-layer ratechart-shift"
+          ref={shiftRef}
+          style={{ width: `${(vbW / W) * 100}%` }}
+        >
+          <svg viewBox={`0 0 ${vbW} ${H}`} preserveAspectRatio="none">
             <path d={rxCurve.area} className="area-rx" />
             <path d={txCurve.area} className="area-tx" />
             <path d={txCurve.line} className="line-tx" vectorEffect="non-scaling-stroke" />
             <path d={rxCurve.line} className="line-rx" vectorEffect="non-scaling-stroke" />
+          </svg>
+        </div>
+        <div className="ratechart-layer">
+          <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none">
             {hoverX !== null && (
               <>
                 <line
@@ -233,6 +318,7 @@ export default function RateChart({ data, binary, capacity = 60, height = 150, i
                 />
                 {hoverRx !== null && (
                   <circle
+                    ref={hoverRxRef}
                     cx={hoverX}
                     cy={hoverRx}
                     r={4}
@@ -242,6 +328,7 @@ export default function RateChart({ data, binary, capacity = 60, height = 150, i
                 )}
                 {hoverTx !== null && (
                   <circle
+                    ref={hoverTxRef}
                     cx={hoverX}
                     cy={hoverTx}
                     r={4}
@@ -251,8 +338,8 @@ export default function RateChart({ data, binary, capacity = 60, height = 150, i
                 )}
               </>
             )}
-          </g>
-        </svg>
+          </svg>
+        </div>
       </div>
     </div>
   );

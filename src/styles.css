@@ -615,8 +615,7 @@ h2 {
   touch-action: none;
 }
 
-.ratechart svg {
-  flex: 1;
+.ratechart-plot > .ratechart-base {
   width: 100%;
   display: block;
   overflow: hidden;
@@ -625,6 +624,26 @@ h2 {
 .ratechart .grid {
   stroke: var(--grid);
   stroke-width: 1;
+}
+
+.ratechart-layer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.ratechart-layer svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+  overflow: hidden;
+}
+
+.ratechart-shift {
+  will-change: transform;
 }
 
 .hover-line {
