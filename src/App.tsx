@@ -262,7 +262,13 @@ export default function App() {
           </button>
           <button
             className="winbtn winbtn-close"
-            title={settings?.close_to_tray ? '关闭（最小化到托盘）' : '关闭'}
+            title={
+              settings?.close_to_tray
+                ? settings.lightweight_mode
+                  ? '关闭（轻量模式到托盘）'
+                  : '关闭（最小化到托盘）'
+                : '关闭'
+            }
             onClick={() => {
               cmd.winClose().catch(() => {});
             }}

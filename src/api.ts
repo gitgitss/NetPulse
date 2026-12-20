@@ -118,6 +118,7 @@ export interface Settings {
   refresh_ms: number;
   retention_days: number;
   close_to_tray: boolean;
+  lightweight_mode: boolean;
   autostart: boolean;
   unit_binary: boolean;
   theme: string; // system | light | dark

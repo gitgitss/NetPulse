@@ -14,17 +14,100 @@ mod webcfg;
 mod webview_mode;
 
 use engine::AppState;
+use std::sync::atomic::Ordering;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, RunEvent, WindowEvent};
 
-fn show_main(app: &tauri::AppHandle) {
-    webview_mode::set_ui_hidden(app, false);
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.show();
-        let _ = w.unminimize();
-        let _ = w.set_focus();
+/// 创建（或重建）主窗口。窗口参数与 tauri.conf.json 等价：1200×780，最小 980×640，
+/// 无边框、不透明、阴影、居中、初始隐藏；WebView2 启动参数按当前渲染设置生成。
+pub fn create_main_window(app: &tauri::AppHandle) -> tauri::Result<tauri::WebviewWindow> {
+    let settings = app.state::<AppState>().settings.lock().unwrap().clone();
+    let mut wb = tauri::WebviewWindowBuilder::new(
+        app,
+        "main",
+        tauri::WebviewUrl::App("index.html".into()),
+    )
+    .title("NetPulse")
+    .inner_size(1200.0, 780.0)
+    .min_inner_size(980.0, 640.0)
+    .visible(false)
+    .decorations(false)
+    .transparent(false)
+    .shadow(true)
+    .resizable(true)
+    .center();
+    #[cfg(windows)]
+    {
+        let args = webview_mode::browser_args(&settings);
+        wb = wb.additional_browser_args(&args);
     }
+    let win = wb.build()?;
+
+    // 关闭按钮：关闭到托盘。轻量模式下销毁窗口（退出 WebView2 进程），普通模式只隐藏窗口。
+    let w_handle = app.clone();
+    let ev_handle = app.clone();
+    win.on_window_event(move |event| match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            let (close_tray, lightweight) = {
+                let st = w_handle.state::<AppState>();
+                let s = st.settings.lock().unwrap();
+                (s.close_to_tray, s.lightweight_mode)
+            };
+            if close_tray {
+                api.prevent_close();
+                hide_main_to_tray(&w_handle, lightweight);
+            } else {
+                w_handle.state::<AppState>().exiting.store(true, Ordering::SeqCst);
+            }
+        }
+        WindowEvent::Resized(_) | WindowEvent::Focused(_) => {
+            webview_mode::sync_ui_visibility(&ev_handle);
+        }
+        _ => {}
+    });
+    Ok(win)
+}
+
+/// 关闭到托盘：轻量模式销毁主窗口（WebView2 进程随之退出，仅保留托盘与后台采集）；
+/// 普通模式仅隐藏窗口。销毁延迟到当前窗口事件处理完成之后，避免在主线程事件回调里重入。
+pub fn hide_main_to_tray(app: &tauri::AppHandle, lightweight: bool) {
+    webview_mode::set_ui_hidden(app, true);
+    if lightweight {
+        let handle = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            let h2 = handle.clone();
+            let _ = handle.run_on_main_thread(move || {
+                if let Some(w) = h2.get_webview_window("main") {
+                    let _ = w.destroy();
+                }
+            });
+        });
+    } else if let Some(w) = app.get_webview_window("main") {
+        let _ = w.hide();
+    }
+}
+
+fn show_main(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        webview_mode::set_ui_hidden(app, false);
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+        return;
+    }
+    // 轻量模式下主窗口已被销毁：不能在窗口事件 / 托盘回调所在的 UI 线程里同步 build（会重入阻塞事件循环，
+// 窗口停在 about:blank 且主线程无响应），改为在后台线程调用 builder，由事件循环异步完成创建。
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        if handle.get_webview_window("main").is_some() {
+            return;
+        }
+        if let Err(e) = create_main_window(&handle) {
+            eprintln!("NetPulse: 重建主窗口失败：{e}");
+        }
+    });
 }
 
 /// 重新启动当前程序：等当前进程退出约 1 秒后由 cmd 启动新的进程，避免单实例插件互相拦截。
@@ -137,54 +220,10 @@ pub fn run() {
                 })
                 .build(app)?;
 
-            // 主窗口：在读取设置后通过 WebviewWindowBuilder 创建，便于把硬件加速 / 渲染 GPU 设置
-            // 转成 WebView2 启动参数（additional_browser_args）；配置中的窗口参数保持等价：
-            // 1200×780，最小 980×640，无边框、不透明、阴影、居中、初始隐藏。
+            // 主窗口：窗口创建、关闭到托盘 / 轻量模式逻辑统一在 create_main_window 中处理。
             // 不再使用透明窗口 + Mica：手动创建窗口时 WebView2 默认白底透明层会导致深色界面发灰发白，
             // 且关闭透明后也减少 DWM / GPU 合成开销。
-            let mut wb = tauri::WebviewWindowBuilder::new(
-                app,
-                "main",
-                tauri::WebviewUrl::App("index.html".into()),
-            )
-            .title("NetPulse")
-            .inner_size(1200.0, 780.0)
-            .min_inner_size(980.0, 640.0)
-            .visible(false)
-            .decorations(false)
-            .transparent(false)
-            .shadow(true)
-            .resizable(true)
-            .center();
-            #[cfg(windows)]
-            {
-                let args = webview_mode::browser_args(&settings);
-                wb = wb.additional_browser_args(&args);
-            }
-            let win = wb.build()?;
-
-            // 主窗口：关闭按钮 → 隐藏到托盘（可在设置里改）
-            let w_handle = handle.clone();
-            let ev_handle = handle.clone();
-            win.on_window_event(move |event| match event {
-                WindowEvent::CloseRequested { api, .. } => {
-                    let st = w_handle.state::<AppState>();
-                    let close_tray = st.settings.lock().unwrap().close_to_tray;
-                    if close_tray {
-                        api.prevent_close();
-                        webview_mode::set_ui_hidden(&w_handle, true);
-                        if let Some(w) = w_handle.get_webview_window("main") {
-                            let _ = w.hide();
-                        }
-                    }
-                }
-                WindowEvent::Resized(_) | WindowEvent::Focused(_) => {
-                    webview_mode::sync_ui_visibility(&ev_handle);
-                }
-                _ => {}
-            });
-
-            // 不启用 Mica：深色/浅色均使用不透明纯色背景，避免发灰发白并降低合成开销。
+            let _win = create_main_window(&handle)?;
 
             // 后台线程：反向 DNS 解析 + 采样引擎
             geo::spawn_dns_worker();
@@ -196,11 +235,24 @@ pub fn run() {
     builder
         .build(tauri::generate_context!())
         .expect("NetPulse 启动失败")
-        .run(|app, event| {
-            if let RunEvent::Exit = event {
+        .run(|app, event| match event {
+            // 轻量模式销毁唯一的主窗口后，事件循环会请求退出；此时保持托盘与后台采集继续运行。
+            // 真正退出（托盘「退出」/ 更新重启）走 AppHandle::exit(0)，code 为 Some，不受影响；
+            // close_to_tray=false 关闭窗口时由 WindowEvent::CloseRequested 置 exiting=true 放行。
+            RunEvent::ExitRequested { api, code, .. } => {
+                let exiting = app
+                    .try_state::<AppState>()
+                    .map(|s| s.exiting.load(Ordering::SeqCst))
+                    .unwrap_or(false);
+                if code.is_none() && !exiting {
+                    api.prevent_exit();
+                }
+            }
+            RunEvent::Exit => {
                 if let Some(state) = app.try_state::<AppState>() {
                     engine::shutdown(&state);
                 }
             }
+            _ => {}
         });
 }

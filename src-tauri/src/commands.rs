@@ -10,7 +10,7 @@ use serde::Serialize;
 use crate::util;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 // ------------------------- 窗口控制 -------------------------
 
@@ -39,9 +39,9 @@ pub fn win_toggle_maximize(window: tauri::WebviewWindow) -> bool {
 }
 
 #[tauri::command]
-pub fn win_hide(app: AppHandle, window: tauri::WebviewWindow) {
-    crate::webview_mode::set_ui_hidden(&app, true);
-    let _ = window.hide();
+pub fn win_hide(app: AppHandle, _window: tauri::WebviewWindow) {
+    let lightweight = app.state::<AppState>().settings.lock().unwrap().lightweight_mode;
+    crate::hide_main_to_tray(&app, lightweight);
 }
 
 #[tauri::command]

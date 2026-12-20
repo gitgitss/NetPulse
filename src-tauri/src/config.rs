@@ -11,6 +11,8 @@ pub struct Settings {
     pub retention_days: u32,
     /// 关闭主窗口时最小化到托盘
     pub close_to_tray: bool,
+    /// 轻量模式：关闭到托盘时销毁界面（WebView2）释放内存，只保留后台采集、托盘和网页配置服务
+    pub lightweight_mode: bool,
     /// 开机自启（计划任务）
     pub autostart: bool,
     /// 流量单位用 1024 进制（KB = 1024 B）；false 时用 1000 进制
@@ -55,6 +57,7 @@ impl Default for Settings {
             refresh_ms: 1000,
             retention_days: 90,
             close_to_tray: true,
+            lightweight_mode: true,
             autostart: false,
             unit_binary: true,
             theme: "system".into(),

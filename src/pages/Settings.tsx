@@ -512,6 +512,19 @@ export default function SettingsPage({ settings, meta, onApply, onAutostart, onE
           </div>
           <div className="set-row">
             <div>
+              <div className="set-label">轻量模式</div>
+              <div className="set-desc">
+                开启后，关闭主窗口到托盘时会关闭并销毁界面（退出 WebView2 渲染进程，仅保留托盘、后台流量采集与网页配置服务），可显著降低托盘常驻内存；从托盘重新打开时自动重建窗口。关闭后仅隐藏窗口。需先开启「关闭主窗口时最小化到托盘」。
+              </div>
+            </div>
+            <Toggle
+              checked={settings.lightweight_mode}
+              disabled={!settings.close_to_tray}
+              onChange={(v) => apply({ lightweight_mode: v })}
+            />
+          </div>
+          <div className="set-row">
+            <div>
               <div className="set-label">开机自启</div>
               <div className="set-desc">通过 Windows 计划任务实现（登录时触发、最高权限），开机后自动以管理员身份静默启动</div>
             </div>

@@ -207,6 +207,8 @@ pub struct AppState {
     pub hidden_since_ms: AtomicU64,
     /// WebView2 是否已因后台省内存而被挂起
     pub webview_suspended: AtomicBool,
+    /// 是否正在正常退出（close_to_tray=false 关闭窗口时为 true，允许无窗口时退出事件循环）
+    pub exiting: AtomicBool,
 }
 
 impl AppState {
@@ -300,6 +302,7 @@ impl AppState {
             ui_hidden: AtomicBool::new(false),
             hidden_since_ms: AtomicU64::new(0),
             webview_suspended: AtomicBool::new(false),
+            exiting: AtomicBool::new(false),
         }
     }
 }
