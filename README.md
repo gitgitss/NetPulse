@@ -126,7 +126,7 @@ npx tauri build
 | 文件 | 说明 |
 | --- | --- |
 | `release\NetPulse.exe` | 免安装单文件（已内嵌前端，约 12 MB）；非管理员启动时会请求 UAC，拒绝则进入受限模式 |
-| `release\NetPulse_0.2.4_x64-setup.exe` | NSIS 安装包（约 3 MB，按用户安装；依赖系统 WebView2，Win11 自带） |
+| `release\NetPulse_0.2.5_x64-setup.exe` | NSIS 安装包（约 3 MB，按用户安装；依赖系统 WebView2，Win11 自带） |
 
 无 GUI 自检（需要管理员权限才有 ETW 数据，stdout 重定向到文件查看）：
 

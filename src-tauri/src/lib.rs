@@ -34,8 +34,11 @@ pub fn restart_process() {
         use std::os::windows::process::CommandExt;
         if let Ok(exe) = std::env::current_exe() {
             let cmdline = format!("ping -n 2 127.0.0.1 >NUL & start \"\" \"{}\"", exe.display());
+            // 用 raw_arg 原样传入命令行：普通 arg 会被 Rust 再转义引号，导致 cmd 的 start "" "路径"
+            // 解析失败并弹出「Windows 找不到 '\\' 文件」。
             let _ = std::process::Command::new("cmd.exe")
-                .args(["/C", &cmdline])
+                .arg("/C")
+                .raw_arg(cmdline)
                 .creation_flags(0x08000000)
                 .spawn();
         }
