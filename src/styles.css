@@ -188,7 +188,7 @@ button:disabled {
   height: 100vh;
   display: flex;
   flex-direction: column;
-  background: var(--bg-window);
+  background: var(--bg-window-solid);
   color: var(--text);
   overflow: hidden;
 }

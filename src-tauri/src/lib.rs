@@ -136,7 +136,9 @@ pub fn run() {
 
             // 主窗口：在读取设置后通过 WebviewWindowBuilder 创建，便于把硬件加速 / 渲染 GPU 设置
             // 转成 WebView2 启动参数（additional_browser_args）；配置中的窗口参数保持等价：
-            // 1200×780，最小 980×640，无边框、透明、阴影、居中、初始隐藏。
+            // 1200×780，最小 980×640，无边框、不透明、阴影、居中、初始隐藏。
+            // 不再使用透明窗口 + Mica：手动创建窗口时 WebView2 默认白底透明层会导致深色界面发灰发白，
+            // 且关闭透明后也减少 DWM / GPU 合成开销。
             let mut wb = tauri::WebviewWindowBuilder::new(
                 app,
                 "main",
@@ -147,7 +149,7 @@ pub fn run() {
             .min_inner_size(980.0, 640.0)
             .visible(false)
             .decorations(false)
-            .transparent(true)
+            .transparent(false)
             .shadow(true)
             .resizable(true)
             .center();
@@ -179,15 +181,7 @@ pub fn run() {
                 _ => {}
             });
 
-            // Windows 11 Mica 材质（失败则回退为不透明纯色背景）
-            #[cfg(windows)]
-            {
-                let dark = matches!(win.theme(), Ok(tauri::Theme::Dark));
-                let ok = window_vibrancy::apply_mica(&win, Some(dark)).is_ok();
-                if let Ok(mut m) = handle.state::<AppState>().meta.lock() {
-                    m.mica = ok;
-                }
-            }
+            // 不启用 Mica：深色/浅色均使用不透明纯色背景，避免发灰发白并降低合成开销。
 
             // 后台线程：反向 DNS 解析 + 采样引擎
             geo::spawn_dns_worker();

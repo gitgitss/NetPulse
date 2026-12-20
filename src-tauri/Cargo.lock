@@ -2038,7 +2038,7 @@ dependencies = [
 
 [[package]]
 name = "netpulse"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "chrono",
  "maxminddb",
