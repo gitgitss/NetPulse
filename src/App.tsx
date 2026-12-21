@@ -50,16 +50,33 @@ function applyAccent(hex: string) {
 
 function Logo() {
   return (
-    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-      <rect x="1" y="1" width="22" height="22" rx="6" fill="url(#np-lg)" />
-      <path d="M4 13h3l2-5 3 9 2.6-7 1.6 3H20" stroke="#fff" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" fill="none" />
-      <defs>
-        <linearGradient id="np-lg" x1="0" y1="0" x2="24" y2="24" gradientUnits="userSpaceOnUse">
-          <stop stopColor="#5b3df5" />
-          <stop offset="1" stopColor="#2fb6c9" />
-        </linearGradient>
-      </defs>
-    </svg>
+    <>
+      <svg className="logo-light" width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <rect x="1" y="1" width="22" height="22" rx="6" fill="url(#np-lg-light)" />
+        <path d="M4 13h3l2-5 3 9 2.6-7 1.6 3H20" stroke="#fff" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" fill="none" />
+        <defs>
+          <linearGradient id="np-lg-light" x1="0" y1="0" x2="24" y2="24" gradientUnits="userSpaceOnUse">
+            <stop stopColor="#5b3df5" />
+            <stop offset="1" stopColor="#2fb6c9" />
+          </linearGradient>
+        </defs>
+      </svg>
+      <svg className="logo-dark" width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <rect x="1" y="1" width="22" height="22" rx="6" fill="url(#np-lg-dark)" />
+        <path d="M4 13h3l2-5 3 9 2.6-7 1.6 3H20" stroke="url(#np-pulse-dark)" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" fill="none" />
+        <defs>
+          <linearGradient id="np-lg-dark" x1="0" y1="0" x2="24" y2="24" gradientUnits="userSpaceOnUse">
+            <stop stopColor="#2d1a50" />
+            <stop offset="1" stopColor="#100a1e" />
+          </linearGradient>
+          <linearGradient id="np-pulse-dark" x1="4" y1="8" x2="20" y2="16" gradientUnits="userSpaceOnUse">
+            <stop stopColor="#b07dff" />
+            <stop offset="0.55" stopColor="#7fc8ff" />
+            <stop offset="1" stopColor="#5fe6ff" />
+          </linearGradient>
+        </defs>
+      </svg>
+    </>
   );
 }
 

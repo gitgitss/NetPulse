@@ -1,6 +1,6 @@
 [package]
 name = "netpulse"
-version = "0.2.8"
+version = "0.2.9"
 description = "NetPulse — 网卡 / Wi-Fi / 进程 / 连接 / 历史流量监视器"
 authors = ["NetPulse"]
 license-file = "../LICENSE"

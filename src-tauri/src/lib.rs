@@ -19,6 +19,23 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, RunEvent, WindowEvent};
 
+/// 随系统深浅色切换托盘与任务栏图标：浅色用蓝色图标，深色用深紫图标。
+fn apply_system_theme_icon(app: &tauri::AppHandle, theme: tauri::Theme) {
+    // 32×32 RGBA（由 icons/32x32-light.png 与 icons/32x32.png 逐像素生成），
+    // 避免为了解码 PNG 给 tauri 开额外的 image-png feature。
+    let rgba: &'static [u8] = match theme {
+        tauri::Theme::Dark => include_bytes!("../icons/32x32-dark.rgba"),
+        _ => include_bytes!("../icons/32x32-light.rgba"),
+    };
+    let icon = tauri::image::Image::new(rgba, 32, 32);
+    if let Some(tray) = app.tray_by_id("main") {
+        let _ = tray.set_icon(Some(icon.clone()));
+    }
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_icon(icon);
+    }
+}
+
 /// 创建（或重建）主窗口。窗口参数与 tauri.conf.json 等价：1200×780，最小 980×640，
 /// 无边框、不透明、阴影、居中、初始隐藏；WebView2 启动参数按当前渲染设置生成。
 pub fn create_main_window(app: &tauri::AppHandle) -> tauri::Result<tauri::WebviewWindow> {
@@ -64,8 +81,13 @@ pub fn create_main_window(app: &tauri::AppHandle) -> tauri::Result<tauri::Webvie
         WindowEvent::Resized(_) | WindowEvent::Focused(_) => {
             webview_mode::sync_ui_visibility(&ev_handle);
         }
+        WindowEvent::ThemeChanged(theme) => {
+            apply_system_theme_icon(&ev_handle, theme.clone());
+        }
         _ => {}
     });
+    let theme = win.theme().unwrap_or(tauri::Theme::Light);
+    apply_system_theme_icon(app, theme);
     Ok(win)
 }
 

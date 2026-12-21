@@ -41,6 +41,14 @@
   --scroll-thumb-hover: rgba(0, 0, 0, 0.42);
 }
 
+.logo-light { display: block; }
+.logo-dark { display: none; }
+
+@media (prefers-color-scheme: dark) {
+  .logo-light { display: none; }
+  .logo-dark { display: block; }
+}
+
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme='light']) {
     --bg-window: rgba(28, 28, 32, 0.82);

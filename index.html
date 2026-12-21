@@ -3,7 +3,22 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <link rel="icon" type="image/x-icon" href="/favicon.ico" />
+    <link id="np-favicon" rel="icon" type="image/x-icon" href="/favicon.ico" />
+    <script>
+      // 标签页图标跟随系统深浅色：浅色用蓝色图标，深色用深紫图标
+      (function () {
+        var mq = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)');
+        var link = document.getElementById('np-favicon');
+        function sync() {
+          if (link && mq) link.href = mq.matches ? '/favicon-dark.ico' : '/favicon.ico';
+        }
+        sync();
+        if (mq) {
+          if (mq.addEventListener) mq.addEventListener('change', sync);
+          else if (mq.addListener) mq.addListener(sync);
+        }
+      })();
+    </script>
     <title>NetPulse</title>
   </head>
   <body spellcheck="false">
