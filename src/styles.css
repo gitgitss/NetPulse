@@ -1589,6 +1589,24 @@ th.num {
   word-break: break-all;
 }
 
+.url-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.url-item .set-path {
+  margin-top: 0;
+}
+
+.btn-mini {
+  height: 22px;
+  padding: 0 8px;
+  font-size: 11px;
+  flex: none;
+}
+
 .set-card > .set-desc {
   padding: 6px 0 10px;
 }

@@ -186,6 +186,10 @@ unsafe extern "system" fn etw_cb(record: *mut EVENT_RECORD) {
             port: remote_port,
             proto: if is_udp { 1 } else { 0 },
         };
+        // 首次见到该流时立即缓存进程名：短命进程在下一 tick 前退出后，仍能显示正确进程名
+        if !c.cum_flow.contains_key(&key) {
+            let _ = crate::procutil::proc_name_opt(pid);
+        }
         let ce = c.cum_flow.entry(key).or_insert_with(|| FlowVal {
             local_ip: Some(local_ip),
             local_port,

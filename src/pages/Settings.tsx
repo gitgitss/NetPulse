@@ -405,18 +405,19 @@ export default function SettingsPage({ settings, meta, onApply, onAutostart, onE
     }
   };
 
-  const copyWebUrl = async () => {
+  const copyWebUrl = async (target?: string) => {
     const urls = webStatus?.urls ?? [];
-    const first = urls[0];
-    if (!first) return;
+    const preferred = urls.find((u) => !/^https?:\/\/(127\.0\.0\.1|localhost)(:|\/)/i.test(u)) ?? urls[0];
+    const text = target ?? preferred;
+    if (!text) return;
     let ok = false;
     try {
-      await navigator.clipboard.writeText(first);
+      await navigator.clipboard.writeText(text);
       ok = true;
     } catch {
       try {
         const ta = document.createElement('textarea');
-        ta.value = first;
+        ta.value = text;
         ta.style.position = 'fixed';
         ta.style.opacity = '0';
         document.body.appendChild(ta);
@@ -427,7 +428,7 @@ export default function SettingsPage({ settings, meta, onApply, onAutostart, onE
         ok = false;
       }
     }
-    setCopyMsg(ok ? `已复制：${first}` : '复制失败，请手动选择地址复制');
+    setCopyMsg(ok ? `已复制：${text}` : '复制失败，请手动选择地址复制');
     window.setTimeout(() => setCopyMsg(null), 3000);
   };
 
@@ -447,6 +448,8 @@ export default function SettingsPage({ settings, meta, onApply, onAutostart, onE
     settings.hw_accel !== meta.effective_hw_accel ||
     settings.render_gpu !== (meta.effective_render_gpu || 'auto');
 
+  const webUrls = webStatus?.urls ?? [];
+  const hasLanUrl = webUrls.some((u) => !/^https?:\/\/(127\.0\.0\.1|localhost)(:|\/)/i.test(u));
   const webPortNum = Number(webPortText);
   const webPortDirty =
     !Number.isInteger(webPortNum) ||
@@ -696,16 +699,23 @@ export default function SettingsPage({ settings, meta, onApply, onAutostart, onE
               {webStatus && webStatus.urls.length > 0 && (
                 <div className="url-list">
                   {webStatus.urls.map((u) => (
-                    <div key={u} className="mono set-path">
-                      {u}
+                    <div key={u} className="url-item">
+                      <span className="mono set-path">{u}</span>
+                      <button className="btn btn-mini" onClick={() => copyWebUrl(u)}>
+                        复制
+                      </button>
                     </div>
                   ))}
                 </div>
               )}
               {copyMsg && <div className="set-msg">{copyMsg}</div>}
             </div>
-            <button className="btn" disabled={!webStatus || webStatus.urls.length === 0} onClick={copyWebUrl}>
-              复制地址
+            <button
+              className="btn"
+              disabled={!webStatus || webStatus.urls.length === 0}
+              onClick={() => copyWebUrl()}
+            >
+              {hasLanUrl ? '复制局域网地址' : '复制地址'}
             </button>
           </div>
           <div className="set-row">

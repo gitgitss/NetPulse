@@ -68,7 +68,16 @@ pub fn notify_settings_changed(settings: &Settings) {
 
 fn local_ipv4s() -> Vec<String> {
     let mut out = Vec::new();
-    let raws = unsafe { crate::net::list_ifaces_raw() };
+    let mut raws = unsafe { crate::net::list_ifaces_raw() };
+    // 物理网卡（Wi-Fi / 以太网）排在前面，虚拟网卡（vEthernet / WSL 等）排后，
+    // 供界面「复制局域网地址」优先取到真实局域网地址。
+    raws.sort_by_key(|r| match r.kind.as_str() {
+        "wifi" | "ethernet" if r.hardware => 0,
+        "wifi" | "ethernet" => 1,
+        "other" => 2,
+        "virtual" => 3,
+        _ => 4,
+    });
     for r in raws {
         if !r.oper_up {
             continue;

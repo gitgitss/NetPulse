@@ -225,7 +225,8 @@ pub fn run() {
             // 且关闭透明后也减少 DWM / GPU 合成开销。
             let _win = create_main_window(&handle)?;
 
-            // 后台线程：反向 DNS 解析 + 采样引擎
+            // 后台线程：进程名跟踪 + 反向 DNS 解析 + 采样引擎
+            procutil::spawn_name_tracker();
             geo::spawn_dns_worker();
             let eh = handle.clone();
             std::thread::spawn(move || engine::engine_loop(eh));
