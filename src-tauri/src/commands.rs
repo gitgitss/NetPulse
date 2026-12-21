@@ -3,7 +3,7 @@ use crate::config::{self, Settings};
 use crate::conns;
 use crate::engine::{AppState, ConnView, GeoStatus, Inner, MetaInfo, Snapshot};
 use crate::etw::FlowKey;
-use crate::geo;
+use crate::geo::{self, GeoStore};
 use crate::procutil;
 use crate::store::{HistoryData, KeyStat, PeriodData};
 use serde::Serialize;
@@ -186,13 +186,15 @@ pub fn get_connections(state: State<AppState>) -> Vec<ConnView> {
 
 pub fn list_connections(state: &AppState) -> Vec<ConnView> {
     let settings = state.settings.lock().unwrap().clone();
-    let mut inner = state.inner.lock().unwrap();
+    // 系统连接表枚举放到锁外，避免大连接表时长时间占住 engine 的 inner 锁
     let rows = conns::list_connections();
+    let mut inner = state.inner.lock().unwrap();
     let now = util::now_ms();
-    let live_flows = inner.live.live_flows.clone();
+    let Inner { live, geo, .. } = &mut *inner;
+    let live_flows = &live.live_flows;
 
     let mut udp_recent: HashMap<(u32, u16), FlowKey> = HashMap::new();
-    for (key, lf) in &live_flows {
+    for (key, lf) in live_flows {
         if key.proto == 1 {
             let better = match udp_recent.get(&(key.pid, lf.local_port)) {
                 Some(old) => {
@@ -265,7 +267,7 @@ pub fn list_connections(state: &AppState) -> Vec<ConnView> {
 
         // 归属地/域名：优先用 ETW 流对应的远端 IP；受限模式没有 ETW，回落到连接表里的远端地址
         let eff_ip = join_ip.or(remote_ip);
-        let (geo_b, host) = describe_remote(&mut inner, &settings, eff_ip);
+        let (geo_b, host) = describe_remote(geo, &settings, eff_ip);
         let lan = eff_ip
             .map(|ip| geo::is_lan_endpoint(&ip, Some(remote_port)))
             .unwrap_or(false);
@@ -299,7 +301,7 @@ pub fn list_connections(state: &AppState) -> Vec<ConnView> {
     recent.sort_by(|a, b| b.1.last_seen.cmp(&a.1.last_seen));
     recent.truncate(200);
     for (k, f) in recent {
-        let (geo_b, host) = describe_remote(&mut inner, &settings, Some(k.ip));
+        let (geo_b, host) = describe_remote(geo, &settings, Some(k.ip));
         out.push(ConnView {
             proto: if k.proto == 0 { "TCP" } else { "UDP" }.to_string(),
             family: if k.ip.is_ipv4() { 4 } else { 6 },
@@ -350,7 +352,7 @@ fn clash_conn_process(raw: &str, local_port: u16, remote_ip: Option<IpAddr>, set
 }
 
 fn describe_remote(
-    inner: &mut Inner,
+    geo_store: &mut GeoStore,
     settings: &Settings,
     ip: Option<IpAddr>,
 ) -> (Option<geo::GeoBrief>, Option<String>) {
@@ -360,7 +362,7 @@ fn describe_remote(
     if ip.is_unspecified() || ip.is_loopback() {
         return (None, None);
     }
-    let g = inner.geo.lookup(&ip);
+    let g = geo_store.lookup(&ip);
     let host = if settings.dns_resolve && !g.private {
         geo::dns_get_or_queue(&ip)
     } else {

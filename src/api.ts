@@ -116,6 +116,7 @@ export interface MetaInfo {
 
 export interface Settings {
   refresh_ms: number;
+  connections_refresh_ms: number;
   retention_days: number;
   close_to_tray: boolean;
   lightweight_mode: boolean;

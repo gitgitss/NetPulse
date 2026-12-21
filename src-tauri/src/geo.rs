@@ -185,8 +185,14 @@ impl GeoStore {
             return g.clone();
         }
         let g = compute_geo(&self.city, &self.asn, ip);
-        if self.cache.len() > 8000 {
-            self.cache.clear();
+        // 连接很多的大机器可能有上万个不同远端 IP：以前超过 8000 直接清空缓存，
+        // 导致每次请求所有 IP 都要重新查 mmdb（网页连接页因此卡死）。改为大容量缓存 +
+        // 满了只淘汰任意一个旧条目，避免整库抖动。
+        const GEO_CACHE_MAX: usize = 50_000;
+        if self.cache.len() >= GEO_CACHE_MAX {
+            if let Some(victim) = self.cache.keys().next().copied() {
+                self.cache.remove(&victim);
+            }
         }
         self.cache.insert(*ip, g.clone());
         g

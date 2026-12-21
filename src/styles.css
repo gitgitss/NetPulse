@@ -1206,6 +1206,29 @@ th.num {
   color: var(--udp);
 }
 
+.conns-card {
+  overflow: auto;
+}
+
+.conns-table {
+  table-layout: fixed;
+  min-width: 1120px;
+}
+
+.conns-table tbody tr.conn-row {
+  height: 45px;
+}
+
+.conns-table tbody tr.conn-row td {
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+
+.conns-table tbody tr.conn-spacer td {
+  padding: 0;
+  border: 0;
+}
+
 .conns-table th,
 .conns-table td {
   padding-left: 7px;

@@ -7,6 +7,8 @@ use std::path::PathBuf;
 pub struct Settings {
     /// 界面刷新间隔（毫秒）：500 / 1000 / 2000 / 5000
     pub refresh_ms: u64,
+    /// 连接页刷新间隔（毫秒）：1000 / 2000 / 5000 / 10000 / 30000
+    pub connections_refresh_ms: u64,
     /// 历史流量保留天数
     pub retention_days: u32,
     /// 关闭主窗口时最小化到托盘
@@ -55,6 +57,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             refresh_ms: 1000,
+            connections_refresh_ms: 2000,
             retention_days: 90,
             close_to_tray: true,
             lightweight_mode: true,
@@ -84,6 +87,9 @@ impl Settings {
     pub fn sanitize(&mut self) {
         if ![500u64, 1000, 2000, 5000].contains(&self.refresh_ms) {
             self.refresh_ms = 1000;
+        }
+        if ![1000u64, 2000, 5000, 10000, 30000].contains(&self.connections_refresh_ms) {
+            self.connections_refresh_ms = 2000;
         }
         self.retention_days = self.retention_days.clamp(7, 3650);
         if !["system", "light", "dark"].contains(&self.theme.as_str()) {

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { cmd, type ConnView, type MetaInfo, type Settings } from '../api';
 import { SearchGlyph } from '../components/Icons';
 import { fmtRate, stateClass } from '../format';
@@ -18,13 +18,19 @@ interface SortState {
   dir: SortDir;
 }
 
+const ROW_H_DEFAULT = 45;
+const OVERSCAN = 8;
+const CONN_REFRESH_OPTIONS = [1000, 2000, 5000, 10000, 30000];
+
+const collator = new Intl.Collator('zh-Hans-CN', { numeric: true, sensitivity: 'base' });
+
 function fmtAddr(addr: string, port: number, family: number): string {
   if (!addr) return '—';
   const a = family === 6 ? `[${addr}]` : addr;
   return port ? `${a}:${port}` : a;
 }
 
-function ipKey(addr: string, family: number): bigint | null {
+function computeIpKey(addr: string, family: number): bigint | null {
   if (!addr) return null;
   if (family === 4) {
     const parts = addr.split('.');
@@ -63,13 +69,24 @@ function ipKey(addr: string, family: number): bigint | null {
   return n;
 }
 
+const ipKeyCache = new Map<string, bigint | null>();
+function ipKey(addr: string, family: number): bigint | null {
+  const key = `${family}|${addr}`;
+  const hit = ipKeyCache.get(key);
+  if (hit !== undefined) return hit;
+  const v = computeIpKey(addr, family);
+  if (ipKeyCache.size > 50_000) ipKeyCache.clear();
+  ipKeyCache.set(key, v);
+  return v;
+}
+
 function cmpText(a: string, b: string, dir: number): number {
   const x = a.trim();
   const y = b.trim();
   if (!x && !y) return 0;
   if (!x) return 1;
   if (!y) return -1;
-  return x.localeCompare(y, 'zh-Hans-CN', { numeric: true, sensitivity: 'base' }) * dir;
+  return collator.compare(x, y) * dir;
 }
 
 function cmpAddr(a: ConnView, b: ConnView, local: boolean, dir: number): number {
@@ -98,6 +115,15 @@ export default function Connections({ settings, meta, onElevate }: Props) {
   const [sort, setSort] = useState<SortState>({ key: 'rx', dir: 'desc' });
   const binary = settings.unit_binary;
   const uiHidden = useUiHidden();
+  const refreshMs = CONN_REFRESH_OPTIONS.includes(Number(settings.connections_refresh_ms))
+    ? Number(settings.connections_refresh_ms)
+    : 2000;
+
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportH, setViewportH] = useState(720);
+  const [rowH, setRowH] = useState(ROW_H_DEFAULT);
 
   const toggleSort = (key: SortKey) => {
     setSort((prev) =>
@@ -110,27 +136,28 @@ export default function Connections({ settings, meta, onElevate }: Props) {
   const arrow = (key: SortKey) =>
     sort.key === key ? <span className="arrow">{sort.dir === 'asc' ? '↑' : '↓'}</span> : null;
 
+  // 串行轮询：上一次请求返回后才开始计时下一次，避免连接表很大 / 响应慢时请求越堆越多
   useEffect(() => {
     if (uiHidden) return;
     let alive = true;
+    let timer: number | undefined;
     const load = async () => {
       try {
         const c = await cmd.getConnections();
-        if (alive) {
-          setConns(c);
-          setLoaded(true);
-        }
+        if (!alive) return;
+        setConns(c);
+        setLoaded(true);
       } catch (e) {
         console.error(e);
       }
+      if (alive) timer = window.setTimeout(load, refreshMs);
     };
     load();
-    const id = window.setInterval(load, 2000);
     return () => {
       alive = false;
-      window.clearInterval(id);
+      if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [uiHidden]);
+  }, [uiHidden, refreshMs]);
 
   const counts = useMemo(() => {
     let est = 0;
@@ -202,6 +229,59 @@ export default function Connections({ settings, meta, onElevate }: Props) {
     return list;
   }, [conns, query, proto, stateF, netF, sort]);
 
+  // 筛选 / 排序条件改变时回到表头
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el) el.scrollTop = 0;
+    setScrollTop(0);
+  }, [query, proto, stateF, netF, sort]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const update = () => setViewportH(el.clientHeight || 720);
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // 首次渲染后实测行高，保证虚拟滚动偏移精确
+  useLayoutEffect(() => {
+    const tr = scrollRef.current?.querySelector<HTMLTableRowElement>('tbody tr.conn-row');
+    if (!tr) return;
+    const h = tr.getBoundingClientRect().height;
+    if (h > 20 && Math.abs(h - rowH) > 0.5) setRowH(h);
+  }, [filtered.length, rowH]);
+
+  const handleScroll = useCallback(() => {
+    if (rafRef.current !== null) return;
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null;
+      const el = scrollRef.current;
+      if (el) setScrollTop(el.scrollTop);
+    });
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    },
+    [],
+  );
+
+  // 只渲染视口附近的少量行：几千上万条连接时不再生成海量 DOM，网页端也不会卡死
+  const rowHUse = rowH > 20 ? rowH : ROW_H_DEFAULT;
+  const startIdx = filtered.length === 0 ? 0 : Math.max(0, Math.floor(scrollTop / rowHUse) - OVERSCAN);
+  const endIdx =
+    filtered.length === 0
+      ? 0
+      : Math.min(filtered.length, Math.ceil((scrollTop + viewportH) / rowHUse) + OVERSCAN);
+  const visible = filtered.slice(startIdx, endIdx);
+  const topPad = startIdx * rowHUse;
+  const bottomPad = Math.max(0, (filtered.length - endIdx) * rowHUse);
+  const refreshSec = Math.max(1, Math.round(refreshMs / 1000));
+
   return (
     <div className="page page-fill">
       {!meta.etw_active && (
@@ -260,8 +340,18 @@ export default function Connections({ settings, meta, onElevate }: Props) {
         </span>
       </div>
 
-      <div className="card table-card">
+      <div className="card table-card conns-card" ref={scrollRef} onScroll={handleScroll}>
         <table className="table conns-table">
+          <colgroup>
+            <col style={{ width: '16%' }} />
+            <col style={{ width: '5.5%' }} />
+            <col style={{ width: '15%' }} />
+            <col style={{ width: '21.5%' }} />
+            <col style={{ width: '18%' }} />
+            <col style={{ width: '9%' }} />
+            <col style={{ width: '7.5%' }} />
+            <col style={{ width: '7.5%' }} />
+          </colgroup>
           <thead>
             <tr>
               <th className="th-sort" onClick={() => toggleSort('process')}>
@@ -298,10 +388,20 @@ export default function Connections({ settings, meta, onElevate }: Props) {
                 </td>
               </tr>
             )}
-            {filtered.map((c, i) => (
-              <tr key={`${c.proto}-${c.pid}-${c.local_addr}-${c.local_port}-${c.remote_addr}-${c.remote_port}-${i}`}>
+            {topPad > 0 && (
+              <tr className="conn-spacer" aria-hidden="true">
+                <td colSpan={8} style={{ height: topPad }} />
+              </tr>
+            )}
+            {visible.map((c, j) => (
+              <tr
+                className="conn-row"
+                key={`${c.proto}-${c.pid}-${c.local_addr}-${c.local_port}-${c.remote_addr}-${c.remote_port}-${startIdx + j}`}
+              >
                 <td>
-                  <span className="cell-main">{c.process}</span>
+                  <span className="cell-main" title={c.process}>
+                    {c.process}
+                  </span>
                   <span className="cell-sub">PID {c.pid}</span>
                 </td>
                 <td>
@@ -330,11 +430,16 @@ export default function Connections({ settings, meta, onElevate }: Props) {
                 <td className="num tx">{c.tx_rate > 0 ? fmtRate(c.tx_rate, binary) : '—'}</td>
               </tr>
             ))}
+            {bottomPad > 0 && (
+              <tr className="conn-spacer" aria-hidden="true">
+                <td colSpan={8} style={{ height: bottomPad }} />
+              </tr>
+            )}
           </tbody>
         </table>
       </div>
       <div className="footnote muted small">
-        每 2 秒刷新 · 状态取系统 TCP/UDP 连接表，速率与流量来自 ETW；「近期」为系统表中已消失但 60 秒内有流量的连接 · 远程 IP 归属与域名异步加载后自动显示
+        每 {refreshSec} 秒刷新（可在设置 → 连接页刷新间隔调整）· 状态取系统 TCP/UDP 连接表，速率与流量来自 ETW；「近期」为系统表中已消失但 60 秒内有流量的连接 · 远程 IP 归属与域名异步加载后自动显示
       </div>
     </div>
   );

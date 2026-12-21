@@ -190,7 +190,9 @@ fn accept_loop(listener: TcpListener, stop: Arc<AtomicBool>) {
                 std::thread::spawn(move || handle_conn(stream));
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(120));
+                // 原来睡 120ms 会让浏览器并发请求（静态资源、API 轮询）逐个排队等待，
+                // 页面首屏和切换明显发卡；5ms 足够空闲省 CPU，停止监听也能很快退出。
+                std::thread::sleep(Duration::from_millis(5));
             }
             Err(_) => {
                 std::thread::sleep(Duration::from_millis(50));

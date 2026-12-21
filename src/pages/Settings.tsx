@@ -491,6 +491,29 @@ export default function SettingsPage({ settings, meta, onApply, onAutostart, onE
           </div>
           <div className="set-row">
             <div>
+              <div className="set-label">连接页刷新间隔</div>
+              <div className="set-desc">连接明细表的自动刷新频率，仅连接页生效；每次请求完成后才计时下一次，大连接表时不会堆积请求</div>
+            </div>
+            <div className="seg">
+              {[
+                [1000, '1 秒'],
+                [2000, '2 秒'],
+                [5000, '5 秒'],
+                [10000, '10 秒'],
+                [30000, '30 秒'],
+              ].map(([v, l]) => (
+                <button
+                  key={v}
+                  className={settings.connections_refresh_ms === v ? 'on' : ''}
+                  onClick={() => apply({ connections_refresh_ms: v as number })}
+                >
+                  {l}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="set-row">
+            <div>
               <div className="set-label">主题</div>
               <div className="set-desc">跟随系统时使用 Windows 的浅色 / 深色模式</div>
             </div>
